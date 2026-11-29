@@ -1112,7 +1112,7 @@ export async function printOpenThread() {
       }),
     );
     const { printMessages } = await import("./print");
-    printMessages(d.subject, items);
+    await printMessages(d.subject, items);
   } catch (e) {
     toast(`Couldn't print: ${e}`);
   }

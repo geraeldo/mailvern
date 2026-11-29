@@ -603,6 +603,16 @@ mod tests {
     }
 
     #[test]
+    fn default_capability_allows_webview_print() {
+        let cap: serde_json::Value = serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        let perms = cap["permissions"].as_array().expect("permissions must be an array");
+        assert!(
+            perms.iter().any(|p| p.as_str() == Some("core:webview:allow-print")),
+            "default capability must grant core:webview:allow-print for macOS window.print()"
+        );
+    }
+
+    #[test]
     fn custom_uri_scheme_parsers_reject_invalid_inputs() {
         assert_eq!(parse_cid_uri(&"mailvern-cid://localhost/42/3".parse().unwrap()), Some((42, 3)));
         assert_eq!(parse_cid_uri(&"mailvern-cid://evil/42/3".parse().unwrap()), None);
