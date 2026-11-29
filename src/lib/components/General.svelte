@@ -1,9 +1,19 @@
 <script lang="ts">
-  import { ui, setUndoSend, setThreaded, setSenderIcons, setRemoteImages, setAutoTrustSent, trustSender, untrustSender, type RemoteImagesMode } from "../state.svelte";
+  import { onMount } from "svelte";
+  import { ui, commitPending, setUndoSend, setThreaded, setSenderIcons, setRemoteImages, setAutoTrustSent, trustSender, untrustSender, type RemoteImagesMode } from "../state.svelte";
   import { THEME_MODES, theme, setThemeMode } from "../theme.svelte";
+  import { updater, loadAppVersion, checkForUpdates, installUpdate } from "../updater.svelte";
   import Select from "./Select.svelte";
   import Switch from "./Switch.svelte";
   import Icon from "./Icon.svelte";
+
+  onMount(() => {
+    loadAppVersion();
+  });
+
+  const downloadPct = $derived(
+    updater.total && updater.total > 0 ? Math.min(100, Math.round((updater.downloaded / updater.total) * 100)) : null,
+  );
 
   const UNDO = [0, 5, 10, 20, 30];
   const REMOTE_MODES: { value: RemoteImagesMode; label: string }[] = [
@@ -128,6 +138,57 @@
   {/if}
 </div>
 
+<div class="group">
+  <div class="gname">Updates</div>
+  <div class="card">
+    <div class="row">
+      <span class="text">
+        <span class="label">
+          {#if updater.status === "available" && updater.version}
+            Mailvern {updater.version} is available
+          {:else if updater.status === "downloading"}
+            Downloading Mailvern {updater.version ?? ""}…
+          {:else if updater.status === "installing"}
+            Installing update…
+          {:else}
+            Mailvern {updater.currentVersion || ""}
+          {/if}
+        </span>
+        <span class="detail">
+          {#if updater.status === "checking"}
+            Checking GitHub Releases for updates…
+          {:else if updater.status === "available"}
+            Ready to download and install
+          {:else if updater.status === "downloading"}
+            {downloadPct != null ? `${downloadPct}% downloaded` : "Downloading update…"}
+          {:else if updater.status === "installing"}
+            Restarting Mailvern…
+          {:else if updater.status === "upToDate"}
+            You're up to date
+          {:else if updater.status === "error"}
+            {updater.error ?? "Couldn't check for updates"}
+          {:else}
+            Updates are downloaded from GitHub Releases
+          {/if}
+        </span>
+      </span>
+      {#if updater.status === "available"}
+        <button type="button" class="btn-primary" onclick={() => installUpdate(commitPending)}>
+          Update & restart
+        </button>
+      {:else}
+        <button
+          type="button"
+          class="btn-add"
+          disabled={updater.status === "checking" || updater.status === "downloading" || updater.status === "installing"}
+          onclick={() => checkForUpdates({ silent: false })}>
+          {updater.status === "checking" ? "Checking…" : "Check for updates"}
+        </button>
+      {/if}
+    </div>
+  </div>
+</div>
+
 <style>
   .gname { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 8px; }
   .group + .group { margin-top: 24px; }
@@ -173,6 +234,18 @@
   }
   .btn-add:hover:not(:disabled) { background: var(--hover); }
   .btn-add:disabled { opacity: 0.45; }
+  .btn-primary {
+    flex: none;
+    height: 28px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 6px;
+    background: var(--accent);
+    color: #fff;
+    font-size: 12.5px;
+    font-weight: 500;
+  }
+  .btn-primary:hover { filter: brightness(1.06); }
   .text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
   .label { font-size: 13.5px; color: var(--text); }
   .addr { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

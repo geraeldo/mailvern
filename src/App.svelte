@@ -21,6 +21,7 @@
   import { snoozePresets } from "./lib/when";
   import { loadRules, rulesUi } from "./lib/rules.svelte";
   import { keymap, comboOf, match, canFireWhileTyping, usesModifier, type Action } from "./lib/shortcuts.svelte";
+  import { checkForUpdates } from "./lib/updater.svelte";
 
   // Lazy-loaded overlays and composer: kept out of the initial boot bundle until opened.
   function lazyComponent<T>(load: () => Promise<{ default: T }>): () => Promise<T> {
@@ -108,6 +109,7 @@
 
   onMount(() => {
     let postBootTimer: ReturnType<typeof setTimeout> | undefined;
+    let updateCheckTimer: ReturnType<typeof setTimeout> | undefined;
     (async () => {
       try {
         await bootstrapApp();
@@ -120,6 +122,17 @@
         refreshBadge();
         notify = (await isPermissionGranted()) || (await requestPermission()) === "granted";
       }, 300);
+      if (!import.meta.env.DEV) {
+        updateCheckTimer = setTimeout(async () => {
+          const res = await checkForUpdates({ silent: true });
+          if (res.available && res.version) {
+            toast(`Mailvern ${res.version} is available`, {
+              ms: 10000,
+              action: { label: "Update", fn: () => openSettings("general") },
+            });
+          }
+        }, 5000);
+      }
     })();
 
     const un = listen<MailEvent>("mail-event", ({ payload: e }) => {
@@ -180,6 +193,10 @@
     const unClose = listen("close-requested", () => {
       if (!closeTopModal()) api.hideWindow();
     });
+    const unCheckUpdates = listen("check-for-updates", () => {
+      openSettings("general");
+      checkForUpdates({ silent: false });
+    });
     const unFocus = getCurrentWindow().onFocusChanged(({ payload: focused }) => {
       windowFocused = focused;
       if (focused) refreshBadge();
@@ -188,12 +205,14 @@
     window.addEventListener("beforeunload", onUnload);
     return () => {
       clearTimeout(postBootTimer);
+      clearTimeout(updateCheckTimer);
       commitPending();
       window.removeEventListener("beforeunload", onUnload);
       un.then((f) => f());
       unMailto.then((f) => f());
       unHidden.then((f) => f());
       unClose.then((f) => f());
+      unCheckUpdates.then((f) => f());
       unFocus.then((f) => f());
     };
   });

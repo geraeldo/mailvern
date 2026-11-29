@@ -9,6 +9,8 @@
     "core:app:allow-set-app-theme",
     "dialog:default",
     "opener:default",
-    "notification:default"
+    "notification:default",
+    "updater:default",
+    "process:allow-restart"
   ]
 }

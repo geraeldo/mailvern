@@ -47,6 +47,7 @@ fn empty_response(status: tauri::http::StatusCode) -> tauri::http::Response<Vec<
 
 
 const MENU_CLOSE_LAYER: &str = "close-layer";
+const MENU_CHECK_UPDATES: &str = "check-updates";
 
 /// Builds the app menu with a custom ⌘W / Ctrl+W item instead of the predefined Close Window
 /// action so the frontend can dismiss open modal sheets before hiding the main window.
@@ -91,12 +92,14 @@ fn build_app_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tau
     #[cfg(target_os = "macos")]
     {
         let pkg_name = app.package_info().name.clone();
+        let check_updates_item = MenuItem::with_id(app, MENU_CHECK_UPDATES, "Check for Updates…", true, None::<&str>)?;
         let app_menu = Submenu::with_items(
             app,
             pkg_name,
             true,
             &[
                 &PredefinedMenuItem::about(app, None, None)?,
+                &check_updates_item,
                 &PredefinedMenuItem::separator(app)?,
                 &PredefinedMenuItem::services(app, None)?,
                 &PredefinedMenuItem::separator(app)?,
@@ -288,6 +291,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(external_links())
         // Reopen the window at the size and place it had when the app quit.
         // Visibility is left out: quitting while the window is hidden must not reopen it hidden.
@@ -484,9 +489,15 @@ pub fn run() {
             commands::rule_facts,
         ])
         .on_menu_event(|app, event| {
-            if event.id().as_ref() == MENU_CLOSE_LAYER {
+            let id = event.id().as_ref();
+            if id == MENU_CLOSE_LAYER {
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.emit("close-requested", ());
+                }
+            } else if id == MENU_CHECK_UPDATES {
+                show_main(app);
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.emit("check-for-updates", ());
                 }
             }
         })
