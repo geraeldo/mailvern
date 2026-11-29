@@ -135,6 +135,8 @@ export const ui = $state({
   accountTarget: "new" as number | "new",
   /** Quick keyboard shortcut cheat-sheet overlay ("?"). */
   shortcutHelp: false,
+  /** Dedicated Sparkle-style software update dialog. */
+  updateModal: false,
   /** Sidebar collapsed state & persisted pane widths. */
   sidebarCollapsed: false,
   sideWidth: 214,

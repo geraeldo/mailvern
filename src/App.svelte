@@ -36,6 +36,7 @@
   const loadPromptModal = lazyComponent(() => import("./lib/components/PromptModal.svelte"));
   const loadSavedSearchModal = lazyComponent(() => import("./lib/components/SavedSearchModal.svelte"));
   const loadSourceModal = lazyComponent(() => import("./lib/components/SourceModal.svelte"));
+  const loadUpdateModal = lazyComponent(() => import("./lib/components/UpdateModal.svelte"));
 
   let list: MessageList;
   let notify = false;
@@ -128,7 +129,7 @@
           if (res.available && res.version) {
             toast(`Mailvern ${res.version} is available`, {
               ms: 10000,
-              action: { label: "Update", fn: () => openSettings("general") },
+              action: { label: "Update", fn: () => { ui.updateModal = true; } },
             });
           }
         }, 5000);
@@ -194,7 +195,7 @@
       if (!closeTopModal()) api.hideWindow();
     });
     const unCheckUpdates = listen("check-for-updates", () => {
-      openSettings("general");
+      ui.updateModal = true;
       checkForUpdates({ silent: false });
     });
     const unFocus = getCurrentWindow().onFocusChanged(({ payload: focused }) => {
@@ -286,7 +287,7 @@
     const combo = comboOf(e);
     if (!combo) return;
     // Settings, pickers, shortcut guide, expanded composer and modals handle their own keys.
-    if (ui.settings || ui.picker || ui.shortcutHelp || ui.folderPrompt || ui.sourceView || ui.composers.some((c) => c.expanded)) return;
+    if (ui.settings || ui.picker || ui.shortcutHelp || ui.folderPrompt || ui.sourceView || ui.updateModal || ui.composers.some((c) => c.expanded)) return;
     if (combo === "mod+p" && ui.detail && ui.selectedIds.length <= 1) {
       e.preventDefault();
       printOpenThread();
@@ -441,6 +442,12 @@
       subject={ui.sourceView.subject}
       source={ui.sourceView.raw}
       onclose={() => (ui.sourceView = null)} />
+  {/await}
+{/if}
+
+{#if ui.updateModal}
+  {#await loadUpdateModal() then UpdateModalComp}
+    <UpdateModalComp onclose={() => (ui.updateModal = false)} />
   {/await}
 {/if}
 
