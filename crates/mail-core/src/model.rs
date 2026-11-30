@@ -631,6 +631,8 @@ pub enum Event {
     /// An agent queued an outgoing message in automatic mode.
     #[serde(rename_all = "camelCase")]
     AgentSent { outbox_id: i64, account_id: i64, subject: String, to: Vec<String> },
+    /// The OS reported a network route came back online or finished switching interfaces.
+    NetworkOnline,
 }
 
 // ---------- agent permissions & approval queue ----------

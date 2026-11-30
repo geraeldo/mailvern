@@ -330,7 +330,8 @@ export type MailEvent =
   | { kind: "rulesChanged"; pendingApproval: number }
   | { kind: "rulePaused"; ruleId: number; name: string; reason: string }
   | { kind: "agentActionsChanged"; pending: number }
-  | { kind: "agentSent"; outboxId: number; accountId: number; subject: string; to: string[] };
+  | { kind: "agentSent"; outboxId: number; accountId: number; subject: string; to: string[] }
+  | { kind: "networkOnline" };
 
 export const api = {
   bootstrap: (view: MailView, limit: number, settingKeys: string[]) =>

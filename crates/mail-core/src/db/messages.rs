@@ -716,6 +716,20 @@ impl Db {
         Ok(stored.map(|b| decompress_raw(&b)))
     }
 
+    pub fn has_body_for_uid(&self, folder_id: i64, uid: u32) -> Result<bool> {
+        let c = self.r();
+        let exists: i64 = c
+            .prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM bodies b
+                    JOIN messages m ON m.id = b.message_id
+                    WHERE m.folder_id = ? AND m.uid = ?
+                )",
+            )?
+            .query_row(params![folder_id, uid], |r| r.get(0))?;
+        Ok(exists != 0)
+    }
+
     /// (account_id, folder_id, folder_path, uid)
     pub fn locate(&self, id: i64) -> Result<(i64, i64, String, u32)> {
         let c = self.r();

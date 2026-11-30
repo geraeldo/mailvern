@@ -1,6 +1,7 @@
 //! Thin helpers over async-imap: connecting, capabilities, folder discovery (LIST-STATUS),
 //! CONDSTORE/UIDPLUS support, and strict tagged-completion response parsing.
 
+use crate::netwatch::NetworkSignal;
 use anyhow::{anyhow, Context, Result};
 use async_native_tls::TlsStream;
 use imap_proto::types::{
@@ -9,14 +10,190 @@ use imap_proto::types::{
 };
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::sync::futures::OwnedNotified;
+use tokio::time::{Instant, Sleep};
 
-pub type Session = async_imap::Session<TlsStream<TcpStream>>;
+pub type Session = async_imap::Session<TlsStream<TrackedStream<TcpStream>>>;
 
 pub const CMD_TIMEOUT: Duration = Duration::from_secs(60);
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+pub const STALL_TIMEOUT: Duration = Duration::from_secs(20);
 pub const LIVENESS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Wraps a TCP stream to abort immediately on OS network changes and fail fast when a read or
+/// write makes zero byte progress for `stall` (while allowing large downloads that keep streaming).
+pub struct TrackedStream<T> {
+    inner: T,
+    signal: NetworkSignal,
+    born_gen: u64,
+    abort_fut: Pin<Box<OwnedNotified>>,
+    stall: Option<Duration>,
+    read_timer: Pin<Box<Sleep>>,
+    reading: bool,
+    write_timer: Pin<Box<Sleep>>,
+    writing: bool,
+}
+
+impl<T> std::fmt::Debug for TrackedStream<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrackedStream")
+            .field("born_gen", &self.born_gen)
+            .field("stall", &self.stall)
+            .finish()
+    }
+}
+
+impl<T> TrackedStream<T> {
+    pub fn new(inner: T, signal: NetworkSignal, born_gen: u64, stall: Option<Duration>) -> Self {
+        let abort_fut = Box::pin(signal.change_notified_owned());
+        let now = Instant::now();
+        TrackedStream {
+            inner,
+            signal,
+            born_gen,
+            abort_fut,
+            stall,
+            read_timer: Box::pin(tokio::time::sleep_until(now)),
+            reading: false,
+            write_timer: Box::pin(tokio::time::sleep_until(now)),
+            writing: false,
+        }
+    }
+
+    /// Returns `true` if the network generation has advanced since this stream was created,
+    /// registering the task waker so future bumps wake this task immediately.
+    fn poll_aborted(&mut self, cx: &mut TaskContext<'_>) -> bool {
+        if self.signal.current() != self.born_gen {
+            return true;
+        }
+        if self.abort_fut.as_mut().poll(cx).is_ready() {
+            self.abort_fut = Box::pin(self.signal.change_notified_owned());
+            if self.signal.current() != self.born_gen {
+                return true;
+            }
+            let _ = self.abort_fut.as_mut().poll(cx);
+        }
+        self.signal.current() != self.born_gen
+    }
+
+    fn aborted_err() -> io::Error {
+        io::Error::new(io::ErrorKind::ConnectionAborted, "Network connection changed")
+    }
+
+    fn stalled_err() -> io::Error {
+        io::Error::new(io::ErrorKind::TimedOut, "Connection stalled")
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for TrackedStream<T> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut TaskContext<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.signal.current() != this.born_gen {
+            return Poll::Ready(Err(Self::aborted_err()));
+        }
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Ready(res) => {
+                this.reading = false;
+                Poll::Ready(res)
+            }
+            Poll::Pending => {
+                if this.poll_aborted(cx) {
+                    this.reading = false;
+                    return Poll::Ready(Err(Self::aborted_err()));
+                }
+                if let Some(dur) = this.stall {
+                    if !this.reading {
+                        this.reading = true;
+                        this.read_timer.as_mut().reset(Instant::now() + dur);
+                    }
+                    if this.read_timer.as_mut().poll(cx).is_ready() {
+                        this.reading = false;
+                        return Poll::Ready(Err(Self::stalled_err()));
+                    }
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for TrackedStream<T> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut TaskContext<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.signal.current() != this.born_gen {
+            return Poll::Ready(Err(Self::aborted_err()));
+        }
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Ready(res) => {
+                this.writing = false;
+                this.reading = false;
+                Poll::Ready(res)
+            }
+            Poll::Pending => {
+                if this.poll_aborted(cx) {
+                    this.writing = false;
+                    return Poll::Ready(Err(Self::aborted_err()));
+                }
+                if let Some(dur) = this.stall {
+                    if !this.writing {
+                        this.writing = true;
+                        this.write_timer.as_mut().reset(Instant::now() + dur);
+                    }
+                    if this.write_timer.as_mut().poll(cx).is_ready() {
+                        this.writing = false;
+                        return Poll::Ready(Err(Self::stalled_err()));
+                    }
+                }
+                Poll::Pending
+            }
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.signal.current() != this.born_gen {
+            return Poll::Ready(Err(Self::aborted_err()));
+        }
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Ready(res) => {
+                this.writing = false;
+                Poll::Ready(res)
+            }
+            Poll::Pending => {
+                if this.poll_aborted(cx) {
+                    this.writing = false;
+                    return Poll::Ready(Err(Self::aborted_err()));
+                }
+                if let Some(dur) = this.stall {
+                    if !this.writing {
+                        this.writing = true;
+                        this.write_timer.as_mut().reset(Instant::now() + dur);
+                    }
+                    if this.write_timer.as_mut().poll(cx).is_ready() {
+                        this.writing = false;
+                        return Poll::Ready(Err(Self::stalled_err()));
+                    }
+                }
+                Poll::Pending
+            }
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.signal.current() != this.born_gen {
+            return Poll::Ready(Err(Self::aborted_err()));
+        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
 
 /// Only the header fields `parse::parse_header` actually uses (5–20x smaller than full `BODY.PEEK[HEADER]`).
 pub const HEADER_ITEMS: &str = "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (DATE FROM TO CC REPLY-TO SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE LIST-ID AUTO-SUBMITTED PRECEDENCE)])";
@@ -69,27 +246,57 @@ pub struct CopyUid {
 }
 
 pub async fn connect(host: &str, port: u16, user: &str, password: &str) -> Result<Session> {
-    let tcp = tokio::time::timeout(Duration::from_secs(20), TcpStream::connect((host, port)))
-        .await
-        .map_err(|_| anyhow!("Timed out connecting to {host}"))?
-        .with_context(|| format!("Can't reach {host}:{port}"))?;
+    connect_with_signal(host, port, user, password, NetworkSignal::new(), Some(STALL_TIMEOUT)).await
+}
+
+pub async fn connect_with_signal(
+    host: &str,
+    port: u16,
+    user: &str,
+    password: &str,
+    signal: NetworkSignal,
+    read_stall: Option<Duration>,
+) -> Result<Session> {
+    let born_gen = signal.current();
+    let tcp = tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(15), TcpStream::connect((host, port))) => {
+            res.map_err(|_| anyhow!("Timed out connecting to {host}"))?
+                .with_context(|| format!("Can't reach {host}:{port}"))?
+        }
+        _ = signal.wait_change(born_gen) => {
+            return Err(anyhow!("Network connection changed"));
+        }
+    };
     let _ = tcp.set_nodelay(true);
-    // OS-level keepalive detects dead NAT/sleep sockets in ~40–60s instead of hanging until timeout.
+    // OS-level keepalive detects dead NAT/sleep sockets in ~30s (15s idle + 3 × 5s probes).
     let ka = TcpKeepalive::new()
-        .with_time(Duration::from_secs(30))
-        .with_interval(Duration::from_secs(10));
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(5))
+        .with_retries(3);
     let _ = SockRef::from(&tcp).set_tcp_keepalive(&ka);
 
-    let tls = tokio::time::timeout(Duration::from_secs(20), async_native_tls::TlsConnector::new().connect(host, tcp))
+    let tracked = TrackedStream::new(tcp, signal, born_gen, read_stall);
+    let tls = tokio::time::timeout(Duration::from_secs(15), async_native_tls::TlsConnector::new().connect(host, tracked))
         .await
         .map_err(|_| anyhow!("Timed out during TLS handshake with {host}"))?
         .context("TLS handshake failed")?;
     let client = async_imap::Client::new(tls);
-    let session = tokio::time::timeout(Duration::from_secs(30), client.login(user, password))
+    let session = tokio::time::timeout(Duration::from_secs(20), client.login(user, password))
         .await
         .map_err(|_| anyhow!("Timed out signing in to {host}"))?
-        .map_err(|(e, _)| anyhow!("Sign-in failed: {e}"))?;
+        .map_err(|(e, _)| match e {
+            async_imap::error::Error::Io(io_err) => anyhow!("Connection interrupted while signing in to {host}: {io_err}"),
+            async_imap::error::Error::ConnectionLost => anyhow!("Connection lost while signing in to {host}"),
+            other => anyhow!("Sign-in failed: {other}"),
+        })?;
     Ok(session)
+}
+
+/// True only when the IMAP server explicitly answered with a tagged `NO` or `BAD` on a live
+/// connection — never on timeouts, EOFs, or aborted/stalled sockets.
+pub fn is_server_refusal(e: &anyhow::Error) -> bool {
+    let msg = format!("{e:#}");
+    msg.contains("(No:") || msg.contains("(Bad:")
 }
 
 /// Queries the server's supported IMAP extensions.
@@ -328,7 +535,8 @@ pub async fn list_folders_with_status<T: Wire>(
     .await;
 
     // If a server advertises LIST-STATUS but rejects the command, fall back to plain LIST.
-    if res.is_err() && use_list_status {
+    // Never fall back on timeouts or dead sockets (that would double the hang on the same socket).
+    if use_list_status && res.as_ref().is_err_and(is_server_refusal) {
         raw_folders.clear();
         statuses.clear();
         run_checked(session, CMD_TIMEOUT, "listing folders", "LIST \"\" \"*\"", |resp| {
@@ -467,7 +675,7 @@ pub async fn select_folder<T: Wire>(
     };
     match open_mailbox(session, &cmd, path).await {
         Ok(mb) => Ok(mb),
-        Err(_) if condstore => open_mailbox(session, &format!("SELECT {quoted}"), path).await,
+        Err(ref e) if condstore && is_server_refusal(e) => open_mailbox(session, &format!("SELECT {quoted}"), path).await,
         Err(e) => Err(e),
     }
 }
@@ -1031,5 +1239,95 @@ mod cut_off_answers {
 
         let changed = fetch_flags_since(&mut s, "1:*", 50).await.unwrap();
         assert_eq!(changed, vec![(11, true, true)]);
+    }
+
+    #[tokio::test]
+    async fn tracked_stream_aborts_immediately_on_network_change() {
+        use tokio::io::AsyncReadExt;
+
+        let signal = NetworkSignal::new();
+        let born = signal.current();
+        let (client_io, _server_io) = tokio::io::duplex(256);
+        let mut tracked = TrackedStream::new(client_io, signal.clone(), born, Some(Duration::from_secs(60)));
+
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 16];
+            tracked.read(&mut buf).await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        signal.bump();
+
+        let err = tokio::time::timeout(Duration::from_millis(500), reader)
+            .await
+            .expect("read should wake immediately after network bump")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+    }
+
+    #[tokio::test]
+    async fn tracked_stream_enforces_stall_timeout_but_allows_streaming_progress() {
+        use tokio::io::AsyncReadExt;
+
+        let signal = NetworkSignal::new();
+        // Silent blackhole: fails after ~60ms stall timeout.
+        let (client_io, _server_io) = tokio::io::duplex(256);
+        let mut stalled = TrackedStream::new(client_io, signal.clone(), signal.current(), Some(Duration::from_millis(60)));
+        let mut buf = [0u8; 16];
+        let err = tokio::time::timeout(Duration::from_secs(1), stalled.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        // Trickling stream: 4 chunks spaced 30ms apart = 120ms total (> 80ms stall), must succeed!
+        let (client_io, mut server_io) = tokio::io::duplex(256);
+        let mut streaming = TrackedStream::new(client_io, signal.clone(), signal.current(), Some(Duration::from_millis(80)));
+        tokio::spawn(async move {
+            for chunk in [b"aa", b"bb", b"cc", b"dd"] {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let _ = server_io.write_all(chunk).await;
+            }
+        });
+        let mut out = Vec::new();
+        streaming.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"aabbccdd");
+    }
+
+    #[tokio::test]
+    async fn select_and_list_do_not_retry_fallback_on_network_abort() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let signal = NetworkSignal::new();
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let tracked = TrackedStream::new(client_io, signal.clone(), signal.current(), Some(Duration::from_secs(60)));
+        let commands_seen = Arc::new(AtomicUsize::new(0));
+        let seen_bg = commands_seen.clone();
+        let sig_bg = signal.clone();
+
+        tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(server_io);
+            let mut lines = BufReader::new(r).lines();
+            let _ = w.write_all(b"* OK ready\r\n").await;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let tag = line.split(' ').next().unwrap_or("").to_string();
+                if line.contains(" LOGIN ") {
+                    let _ = w.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                } else {
+                    seen_bg.fetch_add(1, Ordering::SeqCst);
+                    // Simulate Wi-Fi drop mid-SELECT (CONDSTORE): never answer, bump network signal.
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    sig_bg.bump();
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }
+        });
+
+        let mut s = async_imap::Client::new(tracked).login("u", "p").await.map_err(|(e, _)| e).unwrap();
+        let err = select_folder(&mut s, "INBOX", true).await.unwrap_err();
+        assert!(!is_server_refusal(&err));
+        assert_eq!(commands_seen.load(Ordering::SeqCst), 1, "must not retry plain SELECT on aborted socket");
     }
 }

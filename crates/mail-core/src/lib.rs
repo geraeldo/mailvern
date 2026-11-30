@@ -6,6 +6,7 @@ pub mod icons;
 pub mod ics;
 mod imap;
 pub mod model;
+mod netwatch;
 mod parse;
 pub mod rules;
 pub mod search;

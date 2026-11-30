@@ -5,7 +5,7 @@
   import {
     ui, compose, archiveSelected, trashSelected, toggleJunk, toggleSeen, toggleFlag, selectedRows, roleOf, clearSelection,
     snoozeSelected, unsnoozeSelected, moveSelected, accountById, editQueued, deleteQueued, sendQueuedNow, copyThread, openMessage,
-    printOpenThread,
+    printOpenThread, retryOpenMessage,
   } from "../state.svelte";
   import { hint, keymap, display } from "../shortcuts.svelte";
   import { whenLabel } from "../when";
@@ -173,7 +173,12 @@
   {:else if !showEmail && ui.detailLoading}
     <div class="center"><span class="spinner"></span></div>
   {:else if !showEmail && ui.detailError}
-    <div class="center error">{ui.detailError}</div>
+    <div class="center error-state">
+      <div class="error">{ui.detailError}</div>
+      {#if ui.selectedId != null}
+        <button type="button" class="btn sm" onclick={retryOpenMessage}>Try again</button>
+      {/if}
+    </div>
   {:else if !showEmail}
     <div class="center blank" data-tauri-drag-region>
       <div class="blank-inner">
@@ -349,7 +354,8 @@
     color: var(--text-2);
     font: 500 11px/1 var(--font);
   }
-  .error { padding: 40px; text-align: center; font-size: 13px; color: var(--danger); }
+  .error-state { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 40px; }
+  .error { max-width: 420px; text-align: center; font-size: 13px; color: var(--danger); }
   .spinner {
     width: 20px;
     height: 20px;

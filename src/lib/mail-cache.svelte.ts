@@ -309,6 +309,9 @@ export function preloadRemoteImages(urls: string[]) {
     const img = new Image();
     img.referrerPolicy = "no-referrer";
     img.decoding = "async";
+    img.onerror = () => {
+      preloadedUrls.delete(url);
+    };
     img.src = url;
     warmImages.push(img);
     while (warmImages.length > MAX_WARM_IMAGES) warmImages.shift();

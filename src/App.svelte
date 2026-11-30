@@ -16,7 +16,7 @@
     archiveSelected, trashSelected, toggleJunk, toggleSeen, toggleFlag, accountById, openSettings, openAccountSettings,
     moveSelected, snoozeSelected, unsnoozeSelected, selectAll, extendSelection, clearSelection, snoozeRows, moveRows,
     selectedRows, roleOf, toast, undoToast, runToastAction, copyThread, openMessage, commitPending, setPaneWidths, toggleSidebar, submitFolderPrompt,
-    openMailto, printOpenThread, submitSavedSearch, deleteSavedSearch,
+    openMailto, printOpenThread, submitSavedSearch, deleteSavedSearch, handleNetworkRecovered,
   } from "./lib/state.svelte";
   import { snoozePresets } from "./lib/when";
   import { loadRules, rulesUi } from "./lib/rules.svelte";
@@ -138,8 +138,13 @@
 
     const un = listen<MailEvent>("mail-event", ({ payload: e }) => {
       if (e.kind === "changed") scheduleRefresh(e.accountId, e.folderId);
-      else if (e.kind === "status") ui.status[e.accountId] = { state: e.state, message: e.message };
-      else if (e.kind === "newMail" && notify) {
+      else if (e.kind === "status") {
+        const prev = ui.status[e.accountId]?.state;
+        ui.status[e.accountId] = { state: e.state, message: e.message };
+        if (prev === "error" && e.state === "idle") handleNetworkRecovered(e.accountId);
+      } else if (e.kind === "networkOnline") {
+        handleNetworkRecovered();
+      } else if (e.kind === "newMail" && notify) {
         const acc = accountById(e.accountId);
         if (acc && acc.notify === false) return;
         sendNotification({
@@ -203,12 +208,15 @@
       if (focused) refreshBadge();
     });
     const onUnload = () => commitPending();
+    const onOnline = () => handleNetworkRecovered();
     window.addEventListener("beforeunload", onUnload);
+    window.addEventListener("online", onOnline);
     return () => {
       clearTimeout(postBootTimer);
       clearTimeout(updateCheckTimer);
       commitPending();
       window.removeEventListener("beforeunload", onUnload);
+      window.removeEventListener("online", onOnline);
       un.then((f) => f());
       unMailto.then((f) => f());
       unHidden.then((f) => f());

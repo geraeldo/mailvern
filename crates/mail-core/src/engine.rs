@@ -1,12 +1,13 @@
 use crate::db::{Db, DueSnooze, OutboxRow, PendingOpPayload};
 use crate::model::*;
+use crate::netwatch::{self, NetworkSignal};
 use crate::worker::{idle_loop, Cmd, Worker};
 use crate::icons::{self, Icon, Outcome};
 use crate::{imap, parse, secrets, smtp};
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot, Notify};
@@ -117,6 +118,8 @@ pub struct Engine {
     rules_wake: Arc<Notify>,
     /// Short-lived RAM cache of inline `cid:` raster images for instant `mailvern-cid://` loads.
     cid_cache: Arc<Mutex<CidCache>>,
+    /// Broadcasts OS network interface changes so dead IMAP sockets abort immediately.
+    network: NetworkSignal,
 }
 
 impl Engine {
@@ -130,6 +133,7 @@ impl Engine {
             icons: Arc::new(std::sync::OnceLock::new()),
             rules_wake: Arc::new(Notify::new()),
             cid_cache: Arc::new(Mutex::new(CidCache::default())),
+            network: NetworkSignal::new(),
         })
     }
 
@@ -162,7 +166,43 @@ impl Engine {
         }
         tokio::spawn(scheduler(self.db.clone(), self.events.clone(), self.workers.clone(), self.wake.clone()));
         tokio::spawn(self.clone().rule_runner());
+        self.start_network_monitor();
         Ok(())
+    }
+
+    fn start_network_monitor(&self) {
+        let rt = tokio::runtime::Handle::current();
+        let network = self.network.clone();
+        let events = self.events.clone();
+        let workers = self.workers.clone();
+        let wake = self.wake.clone();
+        let online_seq = Arc::new(AtomicU64::new(0));
+        netwatch::spawn_monitor(move |change| {
+            if change.route_changed {
+                network.bump();
+            }
+            if change.has_route {
+                let seq = online_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let online_seq = online_seq.clone();
+                let network = network.clone();
+                let events = events.clone();
+                let workers = workers.clone();
+                let wake = wake.clone();
+                rt.spawn(async move {
+                    // Debounce rapid IPv4/IPv6/DNS bursts during Wi-Fi association/DHCP.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    if online_seq.load(Ordering::SeqCst) != seq {
+                        return;
+                    }
+                    network.mark_online();
+                    wake.notify_one();
+                    let _ = events.send(Event::NetworkOnline);
+                    for h in workers.lock().unwrap_or_else(|e| e.into_inner()).values() {
+                        let _ = h.tx.send(Cmd::FlushOps);
+                    }
+                });
+            }
+        });
     }
 
     fn start_account(&self, acc: Account) {
@@ -179,12 +219,19 @@ impl Engine {
             self.events.clone(),
             self.rules_wake.clone(),
             last_inbox_write_ms.clone(),
+            self.network.clone(),
             rx,
         );
         let mut tasks = vec![tokio::spawn(worker.run())];
         if delay.is_zero() {
             let _ = tx.send(Cmd::SyncAll { force: false });
-            tasks.push(tokio::spawn(idle_loop(acc, self.db.clone(), last_inbox_write_ms, tx.clone())));
+            tasks.push(tokio::spawn(idle_loop(
+                acc,
+                self.db.clone(),
+                last_inbox_write_ms,
+                self.network.clone(),
+                tx.clone(),
+            )));
         } else {
             let tx_sync = tx.clone();
             tasks.push(tokio::spawn(async move {
@@ -192,11 +239,12 @@ impl Engine {
                 let _ = tx_sync.send(Cmd::SyncAll { force: false });
             }));
             let db = self.db.clone();
+            let network = self.network.clone();
             let tx_idle = tx.clone();
             let idle_delay = delay + Duration::from_millis(250);
             tasks.push(tokio::spawn(async move {
                 tokio::time::sleep(idle_delay).await;
-                idle_loop(acc, db, last_inbox_write_ms, tx_idle).await;
+                idle_loop(acc, db, last_inbox_write_ms, network, tx_idle).await;
             }));
         }
         self.workers.lock().unwrap_or_else(|e| e.into_inner()).insert(acc_id, Handle { tx, tasks });
@@ -731,8 +779,8 @@ impl Engine {
         }
         let (account_id, folder_id, _, uid) = self.db.locate(id)?;
         let (tx, rx) = oneshot::channel();
-        self.send_cmd(account_id, Cmd::FetchBody { folder_id, uid, reply: tx })?;
-        tokio::time::timeout(Duration::from_secs(90), rx)
+        self.send_cmd(account_id, Cmd::FetchBody { folder_id, uid, replies: vec![tx] })?;
+        tokio::time::timeout(Duration::from_secs(135), rx)
             .await
             .map_err(|_| anyhow!("Timed out loading message"))?
             .map_err(|_| anyhow!("Account worker stopped"))??;

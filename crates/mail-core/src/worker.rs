@@ -4,6 +4,7 @@
 use crate::db::{Db, FolderSyncState, NewMessage, PendingOp, PendingOpPayload};
 use crate::imap::{self, CopyUid, FetchedHeader, FolderStatus, ServerCaps, Session, CMD_TIMEOUT, FETCH_TIMEOUT};
 use crate::model::{Account, Event};
+use crate::netwatch::NetworkSignal;
 use crate::{parse, secrets};
 use anyhow::{anyhow, Result};
 use async_imap::extensions::idle::IdleResponse;
@@ -34,7 +35,7 @@ const PREFETCH_MAX_EMAIL_BYTES: u32 = 4 * 1024 * 1024;
 /// (~150 MiB compressed holds ~450–600 MiB of raw RFC 822 mail).
 const MAX_BODY_CACHE_BYTES: i64 = 150 * 1024 * 1024;
 /// Liveness check threshold before reusing an idle worker IMAP session.
-const STALE_SESSION_AFTER: Duration = Duration::from_secs(90);
+const STALE_SESSION_AFTER: Duration = Duration::from_secs(30);
 /// IDLE refresh interval (short enough to recover quickly after sleep/NAT drops).
 const IDLE_REFRESH: Duration = Duration::from_secs(9 * 60);
 /// Suppresses self-triggered IDLE FETCH/EXPUNGE echoes right after our own Inbox writes.
@@ -68,7 +69,7 @@ pub enum Cmd {
     SyncFolder { folder_id: i64, from_idle: bool },
     /// Replay persisted mutations from `pending_ops` immediately.
     FlushOps,
-    FetchBody { folder_id: i64, uid: u32, reply: oneshot::Sender<Result<()>> },
+    FetchBody { folder_id: i64, uid: u32, replies: Vec<oneshot::Sender<Result<()>>> },
     /// Download headers older than anything held locally. Replies with how many arrived (0 = none left).
     FetchOlder { folder_id: i64, reply: oneshot::Sender<Result<usize>> },
     EnsureSent { message_id: String, raw: Vec<u8> },
@@ -94,8 +95,10 @@ pub struct Worker {
     rules_wake: Arc<Notify>,
     /// Shared timestamp (epoch ms) of our last Inbox mutation, so IDLE ignores our own echoes.
     last_inbox_write_ms: Arc<AtomicI64>,
+    network: NetworkSignal,
     rx: mpsc::UnboundedReceiver<Cmd>,
     session: Option<Session>,
+    session_net_gen: u64,
     caps: ServerCaps,
     last_activity: Option<Instant>,
     cached_password: Option<String>,
@@ -117,6 +120,7 @@ impl Worker {
         events: broadcast::Sender<Event>,
         rules_wake: Arc<Notify>,
         last_inbox_write_ms: Arc<AtomicI64>,
+        network: NetworkSignal,
         rx: mpsc::UnboundedReceiver<Cmd>,
     ) -> Self {
         Worker {
@@ -125,8 +129,10 @@ impl Worker {
             events,
             rules_wake,
             last_inbox_write_ms,
+            network,
             rx,
             session: None,
+            session_net_gen: 0,
             caps: ServerCaps::default(),
             last_activity: None,
             cached_password: None,
@@ -176,6 +182,21 @@ impl Worker {
                 if !self.flush_queued {
                     self.flush_queued = true;
                     self.urgent.push_back(Cmd::FlushOps);
+                }
+            }
+            Cmd::FetchBody { folder_id, uid, mut replies } => {
+                replies.retain(|r| !r.is_closed());
+                if replies.is_empty() {
+                    return;
+                }
+                if let Some(Cmd::FetchBody { replies: existing, .. }) = self
+                    .urgent
+                    .iter_mut()
+                    .find(|c| matches!(c, Cmd::FetchBody { folder_id: f, uid: u, .. } if *f == folder_id && *u == uid))
+                {
+                    existing.extend(replies);
+                } else {
+                    self.urgent.push_back(Cmd::FetchBody { folder_id, uid, replies });
                 }
             }
             other => self.urgent.push_back(other),
@@ -239,6 +260,8 @@ impl Worker {
                 let mut res = self.sync_all(force).await;
                 if res.is_err() && had_session {
                     self.reset();
+                    // Serve waiting interactive requests (e.g. FetchBody) before restarting a full sync.
+                    self.drain_urgent().await;
                     res = self.sync_all(force).await;
                 }
                 if let Err(e) = res {
@@ -250,6 +273,7 @@ impl Worker {
                 let mut res = self.run_sync_folder_cmd(folder_id, from_idle).await;
                 if res.is_err() && had_session {
                     self.reset();
+                    self.drain_urgent().await;
                     res = self.run_sync_folder_cmd(folder_id, from_idle).await;
                 }
                 if let Err(e) = res {
@@ -309,9 +333,31 @@ impl Worker {
                     self.fail(e);
                 }
             }
-            Cmd::FetchBody { folder_id, uid, reply } => {
-                let res = self.fetch_body_resilient(folder_id, uid).await;
-                let _ = reply.send(res);
+            Cmd::FetchBody { folder_id, uid, mut replies } => {
+                replies.retain(|r| !r.is_closed());
+                if replies.is_empty() {
+                    return;
+                }
+                if self.db.has_body_for_uid(folder_id, uid).unwrap_or(false) {
+                    for reply in replies {
+                        let _ = reply.send(Ok(()));
+                    }
+                    return;
+                }
+                let res = self.fetch_body_resilient(folder_id, uid, &replies).await;
+                match res {
+                    Ok(()) => {
+                        for reply in replies {
+                            let _ = reply.send(Ok(()));
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        for reply in replies {
+                            let _ = reply.send(Err(anyhow!(msg.clone())));
+                        }
+                    }
+                }
             }
             Cmd::FetchOlder { folder_id, reply } => {
                 let res = self.retry(true, |w| Box::pin(w.fetch_older(folder_id))).await;
@@ -390,24 +436,46 @@ impl Worker {
 
     /// Fetches a single message body. A genuinely missing message on a healthy connection
     /// returns an error to the caller WITHOUT tearing down the session or setting account error.
-    async fn fetch_body_resilient(&mut self, folder_id: i64, uid: u32) -> Result<()> {
-        let had_session = self.session.is_some();
-        let mut res = self.fetch_body_once(folder_id, uid).await;
-        if let Err(ref e) = res {
-            if !is_not_found_err(e) && had_session {
-                self.reset();
-                res = self.fetch_body_once(folder_id, uid).await;
+    /// Retries up to twice across transient/Wi-Fi handoff errors, waking immediately when the OS
+    /// reports the new route is online and stopping early if all callers cancelled.
+    async fn fetch_body_resilient(
+        &mut self,
+        folder_id: i64,
+        uid: u32,
+        replies: &[oneshot::Sender<Result<()>>],
+    ) -> Result<()> {
+        const BACKOFFS_MS: [u64; 2] = [1_200, 2_500];
+        let mut last_err = None;
+        for attempt in 0..=BACKOFFS_MS.len() {
+            if replies.iter().all(|r| r.is_closed()) {
+                return Err(anyhow!("Cancelled"));
+            }
+            let had_session = self.session.is_some();
+            let online_before = self.network.online_gen();
+            match self.fetch_body_once(folder_id, uid).await {
+                Ok(()) => return Ok(()),
+                Err(e) if is_not_found_err(&e) => return Err(e),
+                Err(e) => {
+                    let is_auth = format!("{e:#}").contains("Sign-in failed");
+                    let Some(&delay_ms) = (!is_auth).then(|| BACKOFFS_MS.get(attempt)).flatten() else {
+                        last_err = Some(e);
+                        break;
+                    };
+                    let wait_for_network = !had_session || is_network_change_err(&e);
+                    self.reset();
+                    if wait_for_network {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                            _ = self.network.wait_online(online_before) => {}
+                        }
+                    }
+                }
             }
         }
-        match res {
-            Ok(()) => Ok(()),
-            Err(e) if is_not_found_err(&e) => Err(e),
-            Err(e) => {
-                let msg = format!("{e:#}");
-                self.fail(e);
-                Err(anyhow!(msg))
-            }
-        }
+        let e = last_err.unwrap_or_else(|| anyhow!("Failed loading message"));
+        let msg = format!("{e:#}");
+        self.fail(e);
+        Err(anyhow!(msg))
     }
 
     async fn fetch_body_once(&mut self, folder_id: i64, uid: u32) -> Result<()> {
@@ -458,6 +526,10 @@ impl Worker {
     }
 
     async fn ensure(&mut self) -> Result<&mut Session> {
+        // Immediately discard any session born on a previous network interface/route.
+        if self.session.is_some() && self.session_net_gen != self.network.current() {
+            self.reset();
+        }
         if let Some(last) = self.last_activity {
             if self.session.is_some() && last.elapsed() >= STALE_SESSION_AFTER {
                 let alive = {
@@ -473,7 +545,17 @@ impl Worker {
         }
         if self.session.is_none() {
             let pw = self.password().await?;
-            let mut s = match imap::connect(&self.account.imap_host, self.account.imap_port, &self.account.email, &pw).await {
+            let net_gen = self.network.current();
+            let mut s = match imap::connect_with_signal(
+                &self.account.imap_host,
+                self.account.imap_port,
+                &self.account.email,
+                &pw,
+                self.network.clone(),
+                Some(imap::STALL_TIMEOUT),
+            )
+            .await
+            {
                 Ok(s) => s,
                 Err(e) => {
                     if format!("{e:#}").contains("Sign-in failed") {
@@ -484,6 +566,7 @@ impl Worker {
             };
             self.caps = imap::capabilities(&mut s).await.unwrap_or_default();
             self.session = Some(s);
+            self.session_net_gen = net_gen;
             self.selected = None;
             self.touch();
         }
@@ -839,7 +922,8 @@ impl Worker {
                         }
                         true
                     }
-                    Err(_) => false,
+                    Err(e) if imap::is_server_refusal(&e) => false,
+                    Err(e) => return Err(e),
                 }
             } else {
                 false
@@ -873,13 +957,15 @@ impl Worker {
             let uid_expunged = if uidplus {
                 match tokio::time::timeout(CMD_TIMEOUT, async {
                     match s.uid_expunge(&set).await {
-                        Ok(stream) => stream.try_collect::<Vec<u32>>().await.is_ok(),
-                        Err(_) => false,
+                        Ok(stream) => stream.try_collect::<Vec<u32>>().await.map(|_| true),
+                        Err(async_imap::error::Error::No(_) | async_imap::error::Error::Bad(_)) => Ok(false),
+                        Err(e) => Err(e),
                     }
                 })
                 .await
                 {
-                    Ok(ok) => ok,
+                    Ok(Ok(ok)) => ok,
+                    Ok(Err(e)) => return Err(e.into()),
                     Err(_) => return Err(anyhow!("Timed out expunging messages")),
                 }
             } else {
@@ -1165,6 +1251,7 @@ impl Worker {
             } else {
                 // Still allow prefetching to top up bodies if earlier sync was interrupted.
                 synced_folders.push((*id, path.clone(), *role));
+                self.drain_urgent().await;
             }
         }
 
@@ -1230,7 +1317,8 @@ impl Worker {
                         self.touch();
                         Some(s)
                     }
-                    Err(_) => None,
+                    Err(e) if imap::is_server_refusal(&e) => None,
+                    Err(e) => return Err(e),
                 }
             }
             None => None,
@@ -1574,6 +1662,16 @@ fn is_not_found_err(e: &anyhow::Error) -> bool {
     format!("{e:#}").contains("Message no longer on server")
 }
 
+fn is_network_change_err(e: &anyhow::Error) -> bool {
+    let msg = format!("{e:#}");
+    msg.contains("Network connection changed")
+        || msg.contains("Can't reach")
+        || msg.contains("Connection stalled")
+        || msg.contains("Connection aborted")
+        || msg.contains("Network is unreachable")
+        || msg.contains("Host is unreachable")
+}
+
 fn is_folder_refusal_err(e: &anyhow::Error) -> bool {
     let msg = format!("{e:#}");
     msg.contains("(No:") && !msg.contains("server closed") && !msg.contains("Timed out")
@@ -1589,6 +1687,7 @@ pub async fn idle_loop(
     account: Account,
     db: Arc<Db>,
     last_inbox_write_ms: Arc<AtomicI64>,
+    network: NetworkSignal,
     tx: mpsc::UnboundedSender<Cmd>,
 ) {
     let mut backoff = 5u64;
@@ -1597,7 +1696,8 @@ pub async fn idle_loop(
 
     loop {
         let started = Instant::now();
-        match idle_once(&account, &db, &last_inbox_write_ms, &tx, &mut cached_password, &mut has_connected_before).await {
+        let online_before = network.online_gen();
+        match idle_once(&account, &db, &last_inbox_write_ms, &network, &tx, &mut cached_password, &mut has_connected_before).await {
             Ok(()) => return, // worker gone or server doesn't support IDLE
             Err(e) => {
                 if format!("{e:#}").contains("Sign-in failed") {
@@ -1609,8 +1709,14 @@ pub async fn idle_loop(
                 if tx.is_closed() {
                     return;
                 }
-                tokio::time::sleep(Duration::from_secs(backoff)).await;
-                backoff = (backoff * 2).min(300);
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(backoff)) => {
+                        backoff = (backoff * 2).min(300);
+                    }
+                    _ = network.wait_online(online_before) => {
+                        backoff = 5;
+                    }
+                }
             }
         }
     }
@@ -1620,6 +1726,7 @@ async fn idle_once(
     account: &Account,
     db: &Db,
     last_inbox_write_ms: &AtomicI64,
+    network: &NetworkSignal,
     tx: &mpsc::UnboundedSender<Cmd>,
     cached_password: &mut Option<String>,
     has_connected_before: &mut bool,
@@ -1635,7 +1742,8 @@ async fn idle_once(
             p
         }
     };
-    let mut session = imap::connect(&account.imap_host, account.imap_port, &account.email, &pw).await?;
+    let mut session =
+        imap::connect_with_signal(&account.imap_host, account.imap_port, &account.email, &pw, network.clone(), None).await?;
     let caps = imap::capabilities(&mut session).await.unwrap_or_default();
     if !caps.idle {
         // Server does not advertise RFC 2177 IDLE: exit cleanly and let the 180s poll loop handle syncing.
@@ -1745,7 +1853,15 @@ mod tests {
         };
         let (ev_tx, _) = broadcast::channel(8);
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut w = Worker::new(acc, db, ev_tx, Arc::new(Notify::new()), Arc::new(AtomicI64::new(0)), rx);
+        let mut w = Worker::new(
+            acc,
+            db,
+            ev_tx,
+            Arc::new(Notify::new()),
+            Arc::new(AtomicI64::new(0)),
+            NetworkSignal::new(),
+            rx,
+        );
 
         // Multiple IDLE syncs for same folder collapse into 1; manual overrides from_idle.
         tx.send(Cmd::SyncFolder { folder_id: 5, from_idle: true }).unwrap();
@@ -1757,6 +1873,20 @@ mod tests {
 
         assert!(matches!(w.next_pending(), Some(Cmd::FlushOps)));
         assert!(matches!(w.next_pending(), Some(Cmd::SyncFolder { folder_id: 5, from_idle: false })));
+        assert!(w.next_pending().is_none());
+
+        // Duplicate FetchBody requests coalesce; cancelled callers are dropped on enqueue.
+        let (r1, _rx1) = oneshot::channel();
+        let (r2, _rx2) = oneshot::channel();
+        let (r3, rx3) = oneshot::channel();
+        drop(rx3);
+        tx.send(Cmd::FetchBody { folder_id: 5, uid: 42, replies: vec![r1] }).unwrap();
+        tx.send(Cmd::FetchBody { folder_id: 5, uid: 42, replies: vec![r2] }).unwrap();
+        tx.send(Cmd::FetchBody { folder_id: 5, uid: 99, replies: vec![r3] }).unwrap();
+        match w.next_pending() {
+            Some(Cmd::FetchBody { folder_id: 5, uid: 42, replies }) => assert_eq!(replies.len(), 2),
+            other => panic!("expected coalesced FetchBody, got {:?}", std::mem::discriminant(&other)),
+        }
         assert!(w.next_pending().is_none());
 
         // SyncAll collapses SyncFolder and merges force=true.

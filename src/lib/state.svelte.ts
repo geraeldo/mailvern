@@ -120,6 +120,8 @@ export const ui = $state({
   expandIds: [] as number[],
   detailLoading: false,
   detailError: null as string | null,
+  /** Incremented whenever the network or an account recovers from an error so failed message loads auto-retry. */
+  networkTick: 0,
   query: "",
   /** Where the search looks: starts at the open folder. */
   searchScope: { kind: "all" } as SearchScope,
@@ -876,6 +878,26 @@ export async function openMessage(id: number | null) {
   }
   markRowReadIfNeeded(id, my);
   prewarmAround(id);
+}
+
+/** Re-attempts loading the currently selected message (e.g. after a transient network failure). */
+export function retryOpenMessage() {
+  if (ui.selectedId != null && !ui.detailLoading) {
+    openMessage(ui.selectedId);
+  }
+}
+
+/** Auto-retries failed open message / thread loads when the network or an account comes back online. */
+export function handleNetworkRecovered(accountId?: number) {
+  ui.networkTick += 1;
+  const id = ui.selectedId;
+  if (id == null || !ui.detailError || ui.detailLoading) return;
+  if (ui.detailError.includes("no longer on server")) return;
+  if (accountId != null) {
+    const row = ui.list.find((m) => m.id === id);
+    if (row && row.accountId !== accountId) return;
+  }
+  openMessage(id);
 }
 
 /** Picks up new or changed messages in the open conversation. */

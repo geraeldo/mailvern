@@ -22,6 +22,8 @@
 
   let open = $state(untrack(() => expanded));
   let error = $state<string | null>(null);
+  let retrySeq = $state(0);
+  let lastNetTick = untrack(() => ui.networkTick);
   let el: HTMLDivElement;
 
   const d = $derived(getCachedDetail(m.id));
@@ -42,7 +44,23 @@
   });
   const acc = $derived(accountById(m.accountId));
 
+  function retry() {
+    error = null;
+    retrySeq += 1;
+  }
+
   $effect(() => {
+    const tick = ui.networkTick;
+    if (tick !== lastNetTick) {
+      lastNetTick = tick;
+      if (active && open && error && !error.includes("no longer on server")) {
+        retry();
+      }
+    }
+  });
+
+  $effect(() => {
+    void retrySeq;
     if (active && open && !getCachedDetail(m.id)) {
       const id = m.id;
       let cancelled = false;
@@ -249,7 +267,10 @@
         <MailFrame html={body} {allowRemote} plain={isPlain} {stripTrackers} cacheKey={m.id} {active} />
       </div>
     {:else if error}
-      <div class="err">{error}</div>
+      <div class="err">
+        <span>{error}</span>
+        <button type="button" class="link" onclick={retry}>Try again</button>
+      </div>
     {:else}
       <div class="loading"><span class="spinner"></span></div>
     {/if}
@@ -370,7 +391,7 @@
   @media (prefers-color-scheme: dark) {
     .paper:not(.plain) { padding: 16px 18px; background: #fff; }
   }
-  .err { color: var(--danger); font-size: 13px; padding: 8px 0; }
+  .err { display: flex; align-items: center; gap: 10px; color: var(--danger); font-size: 13px; padding: 8px 0; }
   .loading { display: grid; place-items: center; height: 80px; }
   .spinner {
     width: 18px;
