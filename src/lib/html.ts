@@ -196,7 +196,7 @@ export function wrapFrameDoc(preparedBody: string, allowRemote: boolean, plain =
   pre{white-space:pre-wrap}
   a{color:#2459e0}
   blockquote{margin:0 0 0 2px;padding-left:12px;border-left:2px solid #e3e1dc;color:#55524c}
-</style>${darkOverride}</head><body>${preparedBody}</body></html>`;
+</style>${darkOverride}</head><body>${preparedBody}<style>:root,:root body{height:auto!important;min-height:0!important;max-height:none!important}</style></body></html>`;
 }
 
 /** A self-contained document for the sandboxed reading frame. Scripts never run. */

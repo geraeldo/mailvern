@@ -81,6 +81,15 @@ describe("frameDoc", () => {
     const unstripped = frameDoc(html, true, false, false);
     expect(unstripped).toContain("mailtrack.io");
   });
+
+  it("overrides email html/body height:100% rules after the message body so iframes aren't clipped", () => {
+    const html = `<html><head><style>html,body{height:100%!important;}</style></head><body><p>Hello</p></body></html>`;
+    const doc = frameDoc(html, false);
+    const emailStyleIdx = doc.indexOf("height:100%!important");
+    const overrideIdx = doc.indexOf(":root,:root body{height:auto!important");
+    expect(emailStyleIdx).toBeGreaterThan(-1);
+    expect(overrideIdx).toBeGreaterThan(emailStyleIdx);
+  });
 });
 
 describe("hasRemoteContent", () => {

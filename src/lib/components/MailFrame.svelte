@@ -29,7 +29,7 @@
     // A body detached by the next document reads as 0 tall, so it no longer counts.
     ro = new ResizeObserver(() => {
       if (!body.isConnected || frame?.contentDocument !== d) return;
-      const px = body.getBoundingClientRect().height;
+      const px = Math.max(body.getBoundingClientRect().height, body.scrollHeight);
       // A body being torn down or hidden via display:none reads as 0 tall; keep the old height until then.
       if (px > 0) {
         const next = Math.max(24, Math.ceil(px));
