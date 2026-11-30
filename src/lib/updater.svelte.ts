@@ -39,6 +39,9 @@ function formatError(err: unknown): string {
   if (/pubkey|public key/i.test(msg)) {
     return "Updates aren't configured in this build yet.";
   }
+  if (/valid release JSON/i.test(msg)) {
+    return "Update info isn't available yet. Try again in a minute.";
+  }
   return msg.replace(/^Error:\s*/i, "");
 }
 
