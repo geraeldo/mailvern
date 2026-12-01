@@ -219,6 +219,31 @@ pub fn copy_text(_text: String) -> R<()> {
     Err("Clipboard write not supported on this platform".into())
 }
 
+/// Reads plain text from the clipboard natively without pulling in `tauri-plugin-clipboard-manager`.
+#[cfg(target_os = "macos")]
+#[tauri::command]
+pub fn paste_text() -> R<Option<String>> {
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2_foundation::NSString;
+
+    unsafe {
+        let cls = AnyClass::get(c"NSPasteboard").ok_or("Clipboard unavailable")?;
+        let pb: Option<Retained<AnyObject>> = msg_send![cls, generalPasteboard];
+        let pb = pb.ok_or("Clipboard unavailable")?;
+        let ns_type = NSString::from_str("public.utf8-plain-text");
+        let text: Option<Retained<NSString>> = msg_send![&*pb, stringForType: &*ns_type];
+        Ok(text.map(|s| s.to_string()))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tauri::command]
+pub fn paste_text() -> R<Option<String>> {
+    Err("Clipboard read not supported on this platform".into())
+}
+
 #[derive(serde::Serialize)]
 pub struct FileInfo {
     pub path: String,

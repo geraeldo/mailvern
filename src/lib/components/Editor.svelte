@@ -3,6 +3,13 @@
   import type { Snippet } from "svelte";
   import Icon from "./Icon.svelte";
   import { escapeHtml, sanitize } from "../html";
+  import { insertPlainText, isPlainTextPasteShortcut } from "../paste";
+  import {
+    handleEditorBackspace,
+    handleEditorEnter,
+    handleEditorSpace,
+    handleEditorTab,
+  } from "../editor-shortcuts";
   import { api } from "../api";
   import { toast } from "../state.svelte";
 
@@ -176,7 +183,32 @@
     }
   }
 
+  async function pastePlainText() {
+    keepSelection();
+    let text: string | null = null;
+    try {
+      text = await api.pasteText();
+    } catch {
+      try {
+        text = await navigator.clipboard?.readText();
+      } catch {
+        text = null;
+      }
+    }
+    if (!text) return;
+    restoreSelection();
+    if (insertPlainText(text, el)) {
+      refresh();
+    }
+  }
+
   function onKey(e: KeyboardEvent) {
+    if (e.isComposing) return;
+    if (isPlainTextPasteShortcut(e)) {
+      e.preventDefault();
+      void pastePlainText();
+      return;
+    }
     if (e.metaKey && e.key.toLowerCase() === "k") {
       e.preventDefault();
       toggle("link");
@@ -189,6 +221,30 @@
     } else if (e.metaKey && e.shiftKey && (e.key === "8" || e.key === "*")) {
       e.preventDefault();
       exec("insertUnorderedList");
+    } else if (el && e.key === " " && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (handleEditorSpace(el)) {
+        e.preventDefault();
+        refresh();
+        oninput?.();
+      }
+    } else if (el && e.key === "Enter" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+      if (handleEditorEnter(el)) {
+        e.preventDefault();
+        refresh();
+        oninput?.();
+      }
+    } else if (el && e.key === "Tab" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (handleEditorTab(el, e.shiftKey)) {
+        e.preventDefault();
+        refresh();
+        oninput?.();
+      }
+    } else if (el && e.key === "Backspace" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+      if (handleEditorBackspace(el)) {
+        e.preventDefault();
+        refresh();
+        oninput?.();
+      }
     }
   }
 
@@ -329,6 +385,19 @@
   .area :global(h2) { font-size: 19px; line-height: 1.3; margin: 10px 0 4px; font-weight: 650; }
   .area :global(h3) { font-size: 16px; line-height: 1.35; margin: 8px 0 2px; font-weight: 600; }
   .area :global(ul), .area :global(ol) { padding-left: 24px; margin: 4px 0; }
+  .area :global(code) {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 13px;
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: var(--field);
+    border: 1px solid var(--line);
+  }
+  .area :global(hr) {
+    border: 0;
+    border-top: 1px solid var(--line-strong);
+    margin: 12px 0;
+  }
   .area :global(.mv-quote-head) { color: var(--muted); font-size: 13px; margin-bottom: 6px; }
   .area :global(a) { color: var(--accent); }
   .area :global(img) { max-width: 100%; height: auto; border-radius: 2px; }

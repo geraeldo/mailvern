@@ -9,6 +9,7 @@
   import { api, type MailEvent } from "./lib/api";
   import { allowNativeMenu } from "./lib/menus";
   import { closeTopModal } from "./lib/modal-stack";
+  import { insertPlainText } from "./lib/paste";
   import { refreshBadge } from "./lib/badge.svelte";
   import { pruneBackgroundCaches } from "./lib/mail-cache.svelte";
   import {
@@ -199,6 +200,9 @@
     const unClose = listen("close-requested", () => {
       if (!closeTopModal()) api.hideWindow();
     });
+    const unPastePlain = listen<string>("paste-plain", ({ payload }) => {
+      insertPlainText(payload);
+    });
     const unCheckUpdates = listen("check-for-updates", () => {
       ui.updateModal = true;
       checkForUpdates({ silent: false });
@@ -221,6 +225,7 @@
       unMailto.then((f) => f());
       unHidden.then((f) => f());
       unClose.then((f) => f());
+      unPastePlain.then((f) => f());
       unCheckUpdates.then((f) => f());
       unFocus.then((f) => f());
     };

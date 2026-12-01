@@ -47,6 +47,8 @@ fn empty_response(status: tauri::http::StatusCode) -> tauri::http::Response<Vec<
 
 
 const MENU_CLOSE_LAYER: &str = "close-layer";
+const MENU_PASTE_PLAIN: &str = "paste-plain";
+const MENU_PASTE_PLAIN_ACCEL: &str = "CmdOrCtrl+Alt+Shift+V";
 const MENU_CHECK_UPDATES: &str = "check-updates";
 
 /// Builds the app menu with a custom ⌘W / Ctrl+W item instead of the predefined Close Window
@@ -57,6 +59,13 @@ fn build_app_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tau
     let close_item = MenuItem::with_id(app, MENU_CLOSE_LAYER, "Close", true, Some("CmdOrCtrl+W"))?;
     let file_menu = Submenu::with_items(app, "File", true, &[&close_item])?;
 
+    let paste_plain_item = MenuItem::with_id(
+        app,
+        MENU_PASTE_PLAIN,
+        "Paste and Match Style",
+        true,
+        Some(MENU_PASTE_PLAIN_ACCEL),
+    )?;
     let edit_menu = Submenu::with_items(
         app,
         "Edit",
@@ -68,6 +77,7 @@ fn build_app_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tau
             &PredefinedMenuItem::cut(app, None)?,
             &PredefinedMenuItem::copy(app, None)?,
             &PredefinedMenuItem::paste(app, None)?,
+            &paste_plain_item,
             &PredefinedMenuItem::select_all(app, None)?,
         ],
     )?;
@@ -455,6 +465,7 @@ pub fn run() {
             commands::stage_attachment,
             commands::stage_eml,
             commands::copy_text,
+            commands::paste_text,
             commands::file_info,
             commands::attachment_files,
             commands::contacts,
@@ -493,6 +504,12 @@ pub fn run() {
             if id == MENU_CLOSE_LAYER {
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.emit("close-requested", ());
+                }
+            } else if id == MENU_PASTE_PLAIN {
+                if let Some(w) = app.get_webview_window("main") {
+                    if let Ok(Some(text)) = commands::paste_text() {
+                        let _ = w.emit("paste-plain", text);
+                    }
                 }
             } else if id == MENU_CHECK_UPDATES {
                 show_main(app);

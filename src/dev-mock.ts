@@ -694,6 +694,7 @@ export function installMock() {
       case "permanent_delete":
         return null;
       case "copy_text": (window as any).__copied = args.text; return navigator.clipboard?.writeText(args.text).catch(() => {});
+      case "paste_text": return navigator.clipboard?.readText().catch(() => (window as any).__copied ?? null) ?? (window as any).__copied ?? null;
       case "plugin:app|version": return "0.2.3";
       case "plugin:updater|check": return null;
       case "plugin:process|restart": return null;

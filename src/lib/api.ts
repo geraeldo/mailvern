@@ -406,6 +406,7 @@ export const api = {
   stageAttachment: (id: number, index: number) => invoke<FileInfo>("stage_attachment", { id, index }),
   stageEml: (id: number) => invoke<FileInfo>("stage_eml", { id }),
   copyText: (text: string) => invoke<void>("copy_text", { text }),
+  pasteText: () => invoke<string | null>("paste_text"),
   fileInfo: (paths: string[]) => invoke<FileInfo[]>("file_info", { paths }),
   attachmentFiles: (id: number) => invoke<FileInfo[]>("attachment_files", { id }),
   contacts: (query: string) => invoke<Addr[]>("contacts", { query }),
