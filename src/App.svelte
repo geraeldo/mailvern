@@ -21,7 +21,7 @@
   } from "./lib/state.svelte";
   import { snoozePresets } from "./lib/when";
   import { loadRules, rulesUi } from "./lib/rules.svelte";
-  import { keymap, comboOf, match, canFireWhileTyping, usesModifier, type Action } from "./lib/shortcuts.svelte";
+  import { keymap, comboOf, match, canFireWhileTyping, usesModifier, type Action, type KeyInput } from "./lib/shortcuts.svelte";
   import { checkForUpdates } from "./lib/updater.svelte";
 
   // Lazy-loaded overlays and composer: kept out of the initial boot bundle until opened.
@@ -216,6 +216,9 @@
       ui.updateModal = true;
       checkForUpdates({ silent: false });
     });
+    const unNativeKey = listen<KeyInput>("native-keydown", ({ payload }) => {
+      if (document.activeElement?.tagName === "IFRAME") dispatchKey(payload, false);
+    });
     const unFocus = getCurrentWindow().onFocusChanged(({ payload: focused }) => {
       windowFocused = focused;
       if (focused) refreshBadge();
@@ -236,6 +239,7 @@
       unClose.then((f) => f());
       unPastePlain.then((f) => f());
       unCheckUpdates.then((f) => f());
+      unNativeKey.then((f) => f());
       unFocus.then((f) => f());
     };
   });
@@ -304,48 +308,52 @@
     copyThread,
   };
 
-  function onKey(e: KeyboardEvent) {
+  function dispatchKey(e: KeyInput, isTyping: boolean, preventDefault?: () => void) {
     if (keymap.recording) return;
     const combo = comboOf(e);
     if (!combo) return;
     // Settings, pickers, shortcut guide, expanded composer and modals handle their own keys.
     if (ui.settings || ui.picker || ui.shortcutHelp || ui.folderPrompt || ui.sourceView || ui.updateModal || ui.composers.some((c) => c.expanded)) return;
     if (combo === "mod+p" && ui.detail && ui.selectedIds.length <= 1) {
-      e.preventDefault();
+      preventDefault?.();
       printOpenThread();
       return;
     }
     if (combo === "mod+alt+s") {
-      e.preventDefault();
+      preventDefault?.();
       toggleSidebar();
       return;
     }
-    if (combo === "mod+z" && !typing(e) && ui.toast?.undo) {
-      e.preventDefault();
+    if (combo === "mod+z" && !isTyping && ui.toast?.undo) {
+      preventDefault?.();
       undoToast();
       return;
     }
-    if (e.key === "?" && !e.metaKey && !e.ctrlKey && !e.altKey && !typing(e)) {
-      e.preventDefault();
+    if (e.key === "?" && !e.metaKey && !e.ctrlKey && !e.altKey && !isTyping) {
+      preventDefault?.();
       ui.shortcutHelp = true;
       return;
     }
-    if (combo === "escape" && !typing(e) && clearSelection()) {
-      e.preventDefault();
+    if (combo === "escape" && !isTyping && clearSelection()) {
+      preventDefault?.();
       return;
     }
     // AI answer: Escape goes back from a source to the answer, then out of the answer.
-    if (combo === "escape" && !typing(e) && ui.ai) {
-      e.preventDefault();
+    if (combo === "escape" && !isTyping && ui.ai) {
+      preventDefault?.();
       if (ui.selectedId != null) openMessage(null);
       else import("./lib/ai/search.svelte").then((m) => m.exitAi());
       return;
     }
     const action = match(combo);
     if (!action || action === "send") return;
-    if (typing(e) && !(canFireWhileTyping(action) && usesModifier(combo))) return;
-    e.preventDefault();
+    if (isTyping && !(canFireWhileTyping(action) && usesModifier(combo))) return;
+    preventDefault?.();
     run[action]();
+  }
+
+  function onKey(e: KeyboardEvent) {
+    dispatchKey(e, typing(e), () => e.preventDefault());
   }
 
   const gridCols = $derived(

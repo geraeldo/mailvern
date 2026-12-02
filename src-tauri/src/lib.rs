@@ -11,6 +11,8 @@ mod ai_http;
 mod commands;
 #[cfg(target_os = "macos")]
 mod context_menu;
+#[cfg(target_os = "macos")]
+mod iframe_keys;
 
 fn parse_cid_uri(uri: &tauri::http::Uri) -> Option<(i64, usize)> {
     if uri.host() != Some("localhost") {
@@ -169,7 +171,13 @@ fn external_links() -> tauri::plugin::TauriPlugin<tauri::Wry> {
         })
         .on_webview_ready(|webview| {
             #[cfg(target_os = "macos")]
-            let _ = webview.with_webview(|w| context_menu::install(w.inner()));
+            {
+                let app = webview.app_handle().clone();
+                let _ = webview.with_webview(move |w| {
+                    context_menu::install(w.inner());
+                    iframe_keys::install(w.inner(), app);
+                });
+            }
             #[cfg(not(target_os = "macos"))]
             let _ = webview;
         })

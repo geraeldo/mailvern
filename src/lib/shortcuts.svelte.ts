@@ -61,8 +61,10 @@ export const keymap = $state({
   recording: false,
 });
 
+export type KeyInput = Pick<KeyboardEvent, "key" | "code" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey">;
+
 /** Normalizes a keydown into "mod+shift+k" form. Null for bare modifier presses. */
-export function comboOf(e: KeyboardEvent): string | null {
+export function comboOf(e: KeyInput): string | null {
   if (["Meta", "Control", "Alt", "Shift", "CapsLock", "Fn"].includes(e.key)) return null;
   let key = e.key.toLowerCase();
   // Option changes the character on macOS (⌥A → å); use the physical key instead.
