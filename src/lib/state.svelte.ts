@@ -528,6 +528,21 @@ export async function loadOutbox() {
 /** Server search results for the current query and scope, kept so list refreshes don't ask again. */
 let remote: { q: string; scope: string; rows: Summary[] } | null = null;
 
+/** Rows read during the current Unread view visit; kept visible (unbolded) until navigating away. */
+const unreadKept = new Map<number, Summary>();
+
+function isUnreadList(): boolean {
+  if (ui.ai) return false;
+  const q = ui.query.trim();
+  if (q) return /(?:^|\s)is:unread(?:\s|$)/i.test(q);
+  return ui.view.kind === "smart" && ui.view.name === "unread";
+}
+
+function retainUnreadRow(row: Summary) {
+  if (!isUnreadList()) return;
+  unreadKept.set(row.id, { ...row, ids: [...row.ids], seen: true });
+}
+
 function mergeRows(a: Summary[], b: Summary[]): Summary[] {
   const seen = new Set(a.map((r) => r.id));
   return [...a, ...b.filter((r) => !seen.has(r.id))].sort((x, y) => y.date - x.date || y.id - x.id);
@@ -570,8 +585,9 @@ export async function loadList(reset = true) {
       rows = await api.search(q, scope);
       if (remote?.q === q && remote.scope === scopeKey(scope)) rows = mergeRows(rows, remote.rows);
     } else {
-      const limit = reset ? Math.max(PAGE, ui.list.length) : PAGE;
-      rows = await api.messages(view, null, reset ? 0 : ui.list.length, limit, ui.threaded);
+      const unreadCount = ui.list.filter((m) => !unreadKept.has(m.id)).length;
+      const limit = reset ? Math.max(PAGE, unreadCount) : PAGE;
+      rows = await api.messages(view, null, reset ? 0 : unreadCount, limit, ui.threaded);
       if (my === listSeq) ui.hasMore = rows.length === limit;
     }
   } catch (e) {
@@ -582,14 +598,43 @@ export async function loadList(reset = true) {
     return;
   }
   if (my !== listSeq) return;
+  if (reset && isUnreadList() && unreadKept.size) {
+    const freshIds = new Set<number>();
+    const freshThreads = new Set<string>();
+    for (const r of rows) {
+      freshIds.add(r.id);
+      for (const id of r.ids) freshIds.add(id);
+      if (ui.threaded && r.threadId) freshThreads.add(`${r.accountId}:${r.threadId}`);
+    }
+    const kept: Summary[] = [];
+    for (const [id, row] of unreadKept) {
+      const covered = freshIds.has(id)
+        || row.ids.some((mid) => freshIds.has(mid))
+        || (ui.threaded && !!row.threadId && freshThreads.has(`${row.accountId}:${row.threadId}`));
+      if (covered) {
+        unreadKept.delete(id);
+      } else {
+        kept.push({ ...row, ids: [...row.ids] });
+      }
+    }
+    if (kept.length) rows = mergeRows(rows, kept);
+  }
   const hidden = hiddenPendingIds();
   const filtered = hidden.size ? rows.filter((r) => !hidden.has(r.id)) : rows;
-  ui.list = reset ? filtered : [...ui.list, ...filtered];
+  if (reset) {
+    ui.list = filtered;
+  } else {
+    const existing = new Set(ui.list.map((m) => m.id));
+    ui.list = [...ui.list, ...filtered.filter((r) => !existing.has(r.id))];
+  }
   ui.listReady = true;
   if (q) ui.hasMore = false;
   // A conversation's row moves to its newest message when one arrives: follow it.
   if (ui.selectedId != null && !ui.list.some((m) => m.id === ui.selectedId)) {
-    const holder = ui.list.find((m) => m.ids.includes(ui.selectedId!));
+    const holder = ui.list.find((m) => m.ids.includes(ui.selectedId!))
+      ?? (ui.threaded && ui.detail?.threadId
+        ? ui.list.find((m) => m.accountId === ui.detail!.accountId && m.threadId === ui.detail!.threadId)
+        : undefined);
     if (holder) ui.selectedId = holder.id;
   }
   ui.selectedIds = ui.selectedIds.filter((id) => ui.list.some((m) => m.id === id));
@@ -639,6 +684,7 @@ function clearOpen() {
 
 export function setView(v: View) {
   commitPending();
+  unreadKept.clear();
   reachedStart.delete(viewKey(v));
   ui.view = v;
   // Picking a folder while searching searches there instead.
@@ -667,6 +713,7 @@ function clearAiSession() {
 
 /** Shows an AI search's results (or its progress) in the list. */
 export function showAi(a: AiSearch | null, onClose?: () => void) {
+  unreadKept.clear();
   if (!a) {
     clearAiSession();
   } else {
@@ -689,6 +736,7 @@ export function refreshAi() {
 let serverTimer: ReturnType<typeof setTimeout> | undefined;
 export function setQuery(q: string, keepSavedId = false) {
   clearAiSession();
+  unreadKept.clear();
   ui.query = q;
   if (!keepSavedId) {
     const match = q.trim()
@@ -808,6 +856,7 @@ function markRowReadIfNeeded(id: number, my: number) {
   const row = ui.list.find((m) => m.id === id);
   if (row && !row.seen && my === detailSeq) {
     row.seen = true;
+    retainUnreadRow(row);
     if (ui.detail) ui.detail.seen = true;
     for (const t of ui.thread) if (row.ids.includes(t.id)) t.seen = true;
     updateCachedSeen(row.ids, true);
@@ -1268,7 +1317,9 @@ function deferBulk(label: string, rows: Summary[], call: (ids: number[]) => Prom
   const commit = () => {
     for (const id of rowIds) committingIds.add(id);
     evictMessages(ids);
-    run(call(ids)).finally(() => {
+    run(call(ids)).then((ok) => {
+      if (ok) for (const id of rowIds) unreadKept.delete(id);
+    }).finally(() => {
       for (const id of rowIds) committingIds.delete(id);
     });
   };
@@ -1308,6 +1359,7 @@ export async function permanentDeleteRows(rows: Summary[]) {
   );
   if (!ok) return;
   commitPending();
+  for (const r of rows) unreadKept.delete(r.id);
   const ids = removeRows(rows);
   evictMessages(ids);
   await run(api.permanentDelete(ids));
@@ -1407,6 +1459,8 @@ export function toggleSeenRows(rows: Summary[]) {
       const f = folderById(r.folderId);
       if (f) f.unread = Math.max(0, f.unread + (seen ? -1 : 1));
     }
+    if (seen) retainUnreadRow(r);
+    else unreadKept.delete(r.id);
   }
   const ids = seen ? idsOf(rows) : rows.map((r) => r.id);
   for (const t of ui.thread) if (ids.includes(t.id)) t.seen = seen;
@@ -1422,7 +1476,11 @@ export function toggleFlag() {
   const rows = selectedRows();
   if (!rows.length) return;
   const flagged = rows.some((r) => !r.flagged);
-  for (const r of rows) r.flagged = flagged;
+  for (const r of rows) {
+    r.flagged = flagged;
+    const kept = unreadKept.get(r.id);
+    if (kept) kept.flagged = flagged;
+  }
   const ids = flagged ? rows.map((r) => r.id) : idsOf(rows);
   for (const t of ui.thread) if (ids.includes(t.id)) t.flagged = flagged;
   if (ui.detail && ids.includes(ui.detail.id)) ui.detail.flagged = flagged;
@@ -1433,10 +1491,11 @@ export function toggleFlag() {
 /** Marks everything in a folder (or a unified/smart view) as read, here and on the server. */
 export async function markAllRead(view: MailView) {
   if (view.kind === "smart") {
+    unreadKept.clear();
     for (const m of ui.list) m.seen = true;
     if (ui.detail) ui.detail.seen = true;
     await run(api.markRead(view));
-    if (ui.view.kind === "smart" && ui.view.name === "unread") loadList(true);
+    if (ui.view.kind === "smart" && ui.view.name === "unread") await loadList(true);
     return;
   }
   const inView = (fid: number) =>
