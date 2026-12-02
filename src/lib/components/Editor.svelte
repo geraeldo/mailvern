@@ -402,7 +402,8 @@
     outline: none;
     padding: 4px 0 16px;
     font-size: 14.5px;
-    line-height: 1.6;
+    /* Keep line-height tight: WebKit sizes the caret on wrapped lines to prevLine.selectionBottom..selectionBottom (full line-height). */
+    line-height: 1.35;
     overflow-wrap: anywhere;
   }
   .area:empty::before { content: attr(data-placeholder); color: var(--muted); pointer-events: none; }
