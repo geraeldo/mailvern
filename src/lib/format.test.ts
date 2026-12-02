@@ -5,6 +5,18 @@ describe("format helpers", () => {
   it("formats addresses and display names", () => {
     expect(formatAddr({ name: "Alice", email: "alice@example.com" })).toBe("Alice <alice@example.com>");
     expect(formatAddr({ name: null, email: "alice@example.com" })).toBe("alice@example.com");
+    expect(formatAddr({ name: "nur.lukman@linknet.co.id", email: "nur.lukman@linknet.co.id" })).toBe(
+      "nur.lukman@linknet.co.id",
+    );
+    expect(formatAddr({ name: "NUR.LUKMAN@linknet.co.id", email: "nur.lukman@linknet.co.id" })).toBe(
+      "nur.lukman@linknet.co.id",
+    );
+    expect(formatAddr({ name: "Dr. Jane Smith", email: "jane@example.com" })).toBe(
+      '"Dr. Jane Smith" <jane@example.com>',
+    );
+    expect(formatAddr({ name: 'Doe, "Johnny"', email: "john@example.com" })).toBe(
+      '"Doe, \\"Johnny\\"" <john@example.com>',
+    );
     expect(displayName("  ", "alice@example.com")).toBe("alice@example.com");
     expect(displayName("Alice", "alice@example.com")).toBe("Alice");
   });

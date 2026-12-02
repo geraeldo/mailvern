@@ -45,12 +45,46 @@
     };
   }
 
+  function splitAddresses(raw: string): string[] {
+    const out: string[] = [];
+    let cur = "";
+    let inQuotes = false;
+    let escaped = false;
+    for (const ch of raw) {
+      if (escaped) {
+        cur += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\" && inQuotes) {
+        cur += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        inQuotes = !inQuotes;
+        cur += ch;
+        continue;
+      }
+      if (!inQuotes && (ch === "," || ch === ";" || ch === "\n")) {
+        const trimmed = cur.trim();
+        if (trimmed) out.push(trimmed);
+        cur = "";
+        continue;
+      }
+      cur += ch;
+    }
+    const trimmed = cur.trim();
+    if (trimmed) out.push(trimmed);
+    return out;
+  }
+
   function commit(raw: string): boolean {
     clearTimeout(suggestTimer);
     seq++;
     const seen = new Set(value);
     const added: string[] = [];
-    for (const p of raw.split(/[,;\n]+/).map((s) => s.trim()).filter(Boolean)) {
+    for (const p of splitAddresses(raw)) {
       if (!seen.has(p)) {
         seen.add(p);
         added.push(p);

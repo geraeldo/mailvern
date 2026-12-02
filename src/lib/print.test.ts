@@ -47,7 +47,7 @@ describe("buildPrintMarkup", () => {
     ]);
 
     expect(html).toContain(`Q4 &lt;Report&gt; &amp; &quot;Notes&quot;`);
-    expect(html).toContain(`Alice &lt;CEO&gt; &lt;alice@example.com&gt;`);
+    expect(html).toContain(`&quot;Alice &lt;CEO&gt;&quot; &lt;alice@example.com&gt;`);
     expect(html).toContain("<strong>To:</strong>");
     expect(html).toContain("<strong>Cc:</strong>");
     expect(html).toContain("<p>Hello</p>");

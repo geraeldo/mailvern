@@ -49,6 +49,14 @@ export function colorFor(key: string): string {
 
 export const accountColors = palette;
 
+const RFC5322_SPECIALS = /[()<>@,;:\\".[\]]/;
+
 export function formatAddr(a: { name: string | null; email: string }): string {
-  return a.name ? `${a.name} <${a.email}>` : a.email;
+  const email = a.email.trim();
+  const name = a.name?.trim();
+  if (!name || name.toLowerCase() === email.toLowerCase()) return email;
+  if (RFC5322_SPECIALS.test(name)) {
+    return `"${name.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}" <${email}>`;
+  }
+  return `${name} <${email}>`;
 }

@@ -32,7 +32,29 @@ pub async fn test(acc: &Account, password: &str) -> Result<()> {
 }
 
 fn mailbox(s: &str) -> Result<Mailbox> {
-    s.trim().parse::<Mailbox>().map_err(|_| anyhow!("Invalid address: {s}"))
+    let trimmed = s.trim();
+    if let Ok(mb) = trimmed.parse::<Mailbox>() {
+        return Ok(mb);
+    }
+    if let Some((raw_name, rest)) = trimmed.rsplit_once('<') {
+        if let Some(addr_str) = rest.strip_suffix('>') {
+            if let Ok(addr) = addr_str.trim().parse::<Address>() {
+                let name = raw_name.trim();
+                let name = name
+                    .strip_prefix('"')
+                    .and_then(|n| n.strip_suffix('"'))
+                    .unwrap_or(name)
+                    .trim();
+                let display = if name.is_empty() || name.eq_ignore_ascii_case(addr_str.trim()) {
+                    None
+                } else {
+                    Some(name.to_string())
+                };
+                return Ok(Mailbox::new(display, addr));
+            }
+        }
+    }
+    Err(anyhow!("Invalid address: {s}"))
 }
 
 pub struct InlineImage {
@@ -482,5 +504,32 @@ mod tests {
         assert_eq!(imgs[0].bytes, vec![1, 2, 3, 4]);
         let expected = format!("src=\"cid:{}\"", imgs[0].cid);
         assert_eq!(out.matches(&expected).count(), 2);
+    }
+
+    #[test]
+    fn mailbox_handles_unquoted_special_display_names() {
+        // Email used as its own unquoted display name should collapse to a bare address.
+        let mb = mailbox("nur.lukman@linknet.co.id <nur.lukman@linknet.co.id>").unwrap();
+        assert_eq!(mb.name, None);
+        assert_eq!(mb.email.to_string(), "nur.lukman@linknet.co.id");
+
+        // Unquoted display name with dots/commas should be preserved and accepted by build().
+        let mb = mailbox("Dr. Jane Smith <jane@example.com>").unwrap();
+        assert_eq!(mb.name.as_deref(), Some("Dr. Jane Smith"));
+        assert_eq!(mb.email.to_string(), "jane@example.com");
+
+        let built = build(
+            &acc(),
+            &out(&["nur.lukman@linknet.co.id <nur.lukman@linknet.co.id>", "Dr. Jane Smith <jane@example.com>"], &[]),
+            "<6@example.com>",
+            false,
+        )
+        .unwrap();
+        assert_eq!(built.envelope.to, vec!["nur.lukman@linknet.co.id", "jane@example.com"]);
+
+        // Invalid addresses and trailing garbage must still be rejected.
+        assert!(mailbox("not-an-email").is_err());
+        assert!(mailbox("Name <not-an-email>").is_err());
+        assert!(mailbox("Name <a@b.com> extra").is_err());
     }
 }
