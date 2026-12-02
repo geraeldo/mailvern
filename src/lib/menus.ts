@@ -1,3 +1,4 @@
+import { LogicalPosition } from "@tauri-apps/api/dpi";
 import { Menu } from "@tauri-apps/api/menu";
 import type { Account, Addr, Detail, MailView, SavedSearch, Summary } from "./api";
 import { api } from "./api";
@@ -24,9 +25,9 @@ function toOptions(items: Item[]): any[] {
   );
 }
 
-async function popup(items: Item[]) {
+async function popup(items: Item[], at?: LogicalPosition) {
   const menu = await Menu.new({ items: toOptions(items) });
-  await menu.popup();
+  await menu.popup(at);
 }
 
 /** Collapse/expand one sidebar group, plus every group at once. */
@@ -133,6 +134,37 @@ export async function messageMenu(m: Summary) {
     snoozed ? { text: "Unsnooze", action: unsnoozeSelected } : { text: "Snooze…", action: snoozeSelected },
     ...(one && ui.detail ? ["-" as const, { text: "Create Rule", items: ruleItems() }] : []),
   ]);
+}
+
+/** Overflow ("More actions") menu for the reader toolbar. */
+export function readerMoreMenu(anchor?: HTMLElement | null) {
+  const rows = selectedRows();
+  const d = ui.detail;
+  if (!d || rows.length !== 1) return;
+  const seen = rows[0].seen;
+  const targets = ui.folders.filter((f) => f.accountId === d.accountId && f.id !== d.folderId && f.role !== "snoozed");
+  const at = anchor
+    ? (() => {
+        const r = anchor.getBoundingClientRect();
+        return new LogicalPosition(r.left, r.bottom + 4);
+      })()
+    : undefined;
+  return popup([
+    { text: seen ? "Mark as Unread" : "Mark as Read", action: toggleSeen },
+    targets.length
+      ? { text: "Move to", items: [...targets.map((f) => ({ text: f.name, action: () => moveRows(rows, f) })), "-" as const, { text: "Other…", action: moveSelected }] }
+      : { text: "Move to…", action: moveSelected },
+    { text: selectedIsJunk() ? "Not Junk" : "Move to Junk", action: toggleJunk },
+    { text: "Delete Permanently…", action: permanentDeleteSelected },
+    "-",
+    { text: "Forward as Attachment (.eml)", action: () => ui.detail && forwardAsAttachment(ui.detail) },
+    { text: ui.thread.length > 1 ? "Copy Conversation" : "Copy Message", action: copyThread },
+    { text: "Print…", action: printOpenThread },
+    { text: "Export as .eml…", action: () => ui.detail && exportMessageEml(ui.detail.id, ui.detail.subject) },
+    { text: "View Original Source…", action: () => ui.detail && openRawSource(ui.detail.id, ui.detail.subject) },
+    "-",
+    { text: "Create Rule", items: ruleItems() },
+  ], at);
 }
 
 /** "Create Rule" choices for the open message: by its sender, domain, list or subject. */

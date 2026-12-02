@@ -3,10 +3,11 @@
   import MailFrame from "./MailFrame.svelte";
   import ThreadMessage from "./ThreadMessage.svelte";
   import {
-    ui, compose, archiveSelected, trashSelected, toggleJunk, toggleSeen, toggleFlag, selectedRows, roleOf, clearSelection,
-    snoozeSelected, unsnoozeSelected, moveSelected, accountById, editQueued, deleteQueued, sendQueuedNow, copyThread, openMessage,
-    printOpenThread, retryOpenMessage,
+    ui, compose, archiveSelected, trashSelected, toggleSeen, toggleFlag, selectedRows, roleOf, clearSelection,
+    snoozeSelected, unsnoozeSelected, moveSelected, accountById, editQueued, deleteQueued, sendQueuedNow, openMessage,
+    retryOpenMessage,
   } from "../state.svelte";
+  import { readerMoreMenu } from "../menus";
   import { hint, keymap, display } from "../shortcuts.svelte";
   import { whenLabel } from "../when";
   import { readerPool, type ReaderPane } from "../mail-cache.svelte";
@@ -21,12 +22,11 @@
   const outboxItem = $derived(ui.view.kind === "outbox" ? ui.outbox.find((o) => o.id === ui.outboxSelected) : undefined);
   /** The rows the toolbar acts on. */
   const rows = $derived(selectedRows());
-  const isJunk = $derived(rows.length > 0 && roleOf(rows[0]) === "junk");
   const snoozed = $derived(rows.length > 0 && rows.every((r) => roleOf(r) === "snoozed"));
   const unread = $derived(rows.some((r) => !r.seen));
   const flagged = $derived(rows.length > 0 && rows.every((r) => r.flagged));
   const oneAccount = $derived(new Set(rows.map((r) => r.accountId)).size === 1);
-  const showTools = $derived(ui.view.kind !== "outbox" && (multi || !!d));
+  const showTools = $derived(ui.view.kind !== "outbox" && !multi && !!d);
   /** AI search: its answer fills the reader until a source is opened. */
   const answer = $derived(ui.ai && ui.view.kind !== "outbox" && ui.selectedId == null && !multi);
   const showEmail = $derived(!outboxItem && !(answer && ui.ai) && !multi && !!d);
@@ -81,41 +81,20 @@
       </div>
     {:else if showTools}
       <div class="tools">
-        {#if !multi}
-          <button type="button" class="icon-btn" title={hint("Reply", "reply")} aria-label="Reply" onclick={() => compose("reply")}><Icon name="reply" size={17} /></button>
-          <button type="button" class="icon-btn" title={hint("Reply all", "replyAll")} aria-label="Reply all" onclick={() => compose("replyAll")}><Icon name="replyAll" size={17} /></button>
-          <button type="button" class="icon-btn" title={hint("Forward", "forward")} aria-label="Forward" onclick={() => compose("forward")}><Icon name="forward" size={17} /></button>
-          <span class="sep"></span>
-        {/if}
+        <button type="button" class="icon-btn" title={hint("Reply", "reply")} aria-label="Reply" onclick={() => compose("reply")}><Icon name="reply" size={17} /></button>
+        <button type="button" class="icon-btn" title={hint("Reply all", "replyAll")} aria-label="Reply all" onclick={() => compose("replyAll")}><Icon name="replyAll" size={17} /></button>
+        <button type="button" class="icon-btn" title={hint("Forward", "forward")} aria-label="Forward" onclick={() => compose("forward")}><Icon name="forward" size={17} /></button>
+        <span class="sep"></span>
         <button type="button" class="icon-btn" title={hint("Archive", "archive")} aria-label="Archive" onclick={archiveSelected}><Icon name="archive" size={17} /></button>
         <button type="button" class="icon-btn" title={hint("Delete", "delete")} aria-label="Delete" onclick={trashSelected}><Icon name="trash" size={17} /></button>
-        {#if isJunk}
-          <button type="button" class="icon-btn" title={hint("Not junk", "junk")} aria-label="Not junk" onclick={toggleJunk}><Icon name="inbox" size={17} /></button>
-        {:else}
-          <button type="button" class="icon-btn" title={hint("Move to junk", "junk")} aria-label="Move to junk" onclick={toggleJunk}><Icon name="junk" size={17} /></button>
-        {/if}
-        <button
-          type="button"
-          class="icon-btn"
-          title={oneAccount ? hint("Move to folder", "move") : "Select messages from one account to move"}
-          aria-label="Move to folder"
-          disabled={!oneAccount}
-          onclick={moveSelected}>
-          <Icon name="move" size={17} />
-        </button>
         {#if snoozed}
           <button type="button" class="icon-btn on" title="Unsnooze" aria-label="Unsnooze" onclick={unsnoozeSelected}><Icon name="clock" size={17} /></button>
         {:else}
           <button type="button" class="icon-btn" title={hint("Snooze", "snooze")} aria-label="Snooze" onclick={snoozeSelected}><Icon name="clock" size={17} /></button>
         {/if}
-        <span class="sep"></span>
-        <button type="button" class="icon-btn" class:on={unread} title={hint(unread ? "Mark as read" : "Mark as unread", "toggleUnread")} aria-label={unread ? "Mark as read" : "Mark as unread"} onclick={toggleSeen}><Icon name="unread" size={17} /></button>
         <button type="button" class="icon-btn" class:flagged title={hint("Flag", "toggleFlag")} aria-label="Flag" onclick={toggleFlag}><Icon name="flag" size={17} /></button>
-        {#if !multi}
-          <span class="sep"></span>
-          <button type="button" class="icon-btn" title={hint(ui.thread.length > 1 ? "Copy conversation as text" : "Copy message as text", "copyThread")} aria-label="Copy as text" onclick={copyThread}><Icon name="copy" size={17} /></button>
-          <button type="button" class="icon-btn" title="Print  ⌘P" aria-label="Print" onclick={printOpenThread}><Icon name="print" size={17} /></button>
-        {/if}
+        <span class="sep"></span>
+        <button type="button" class="icon-btn" title="More actions" aria-label="More actions" onclick={(e) => readerMoreMenu(e.currentTarget)}><Icon name="more" size={17} /></button>
       </div>
     {/if}
   </header>
