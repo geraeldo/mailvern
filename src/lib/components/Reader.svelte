@@ -2,11 +2,14 @@
   import Icon from "./Icon.svelte";
   import MailFrame from "./MailFrame.svelte";
   import ThreadMessage from "./ThreadMessage.svelte";
+  import Avatar from "./Avatar.svelte";
+  import BodySkeleton from "./BodySkeleton.svelte";
   import {
     ui, compose, archiveSelected, trashSelected, toggleSeen, toggleFlag, selectedRows, roleOf, clearSelection,
-    snoozeSelected, unsnoozeSelected, moveSelected, accountById, editQueued, deleteQueued, sendQueuedNow, openMessage,
-    retryOpenMessage,
+    snoozeSelected, unsnoozeSelected, moveSelected, accountById, accountLabel, editQueued, deleteQueued, sendQueuedNow,
+    openMessage, retryOpenMessage,
   } from "../state.svelte";
+  import { displayName, longDate, shortDate } from "../format";
   import { readerMoreMenu } from "../menus";
   import { hint, keymap, display } from "../shortcuts.svelte";
   import { whenLabel } from "../when";
@@ -26,7 +29,12 @@
   const unread = $derived(rows.some((r) => !r.seen));
   const flagged = $derived(rows.length > 0 && rows.every((r) => r.flagged));
   const oneAccount = $derived(new Set(rows.map((r) => r.accountId)).size === 1);
-  const showTools = $derived(ui.view.kind !== "outbox" && !multi && !!d);
+  const loadingSummary = $derived(
+    ui.detailLoading && !d && ui.selectedId != null
+      ? ui.list.find((m) => m.id === ui.selectedId)
+      : undefined
+  );
+  const showTools = $derived(ui.view.kind !== "outbox" && !multi && (!!d || !!loadingSummary));
   /** AI search: its answer fills the reader until a source is opened. */
   const answer = $derived(ui.ai && ui.view.kind !== "outbox" && ui.selectedId == null && !multi);
   const showEmail = $derived(!outboxItem && !(answer && ui.ai) && !multi && !!d);
@@ -81,9 +89,9 @@
       </div>
     {:else if showTools}
       <div class="tools">
-        <button type="button" class="icon-btn" title={hint("Reply", "reply")} aria-label="Reply" onclick={() => compose("reply")}><Icon name="reply" size={17} /></button>
-        <button type="button" class="icon-btn" title={hint("Reply all", "replyAll")} aria-label="Reply all" onclick={() => compose("replyAll")}><Icon name="replyAll" size={17} /></button>
-        <button type="button" class="icon-btn" title={hint("Forward", "forward")} aria-label="Forward" onclick={() => compose("forward")}><Icon name="forward" size={17} /></button>
+        <button type="button" class="icon-btn" title={hint("Reply", "reply")} aria-label="Reply" disabled={!d} onclick={() => compose("reply")}><Icon name="reply" size={17} /></button>
+        <button type="button" class="icon-btn" title={hint("Reply all", "replyAll")} aria-label="Reply all" disabled={!d} onclick={() => compose("replyAll")}><Icon name="replyAll" size={17} /></button>
+        <button type="button" class="icon-btn" title={hint("Forward", "forward")} aria-label="Forward" disabled={!d} onclick={() => compose("forward")}><Icon name="forward" size={17} /></button>
         <span class="sep"></span>
         <button type="button" class="icon-btn" title={hint("Archive", "archive")} aria-label="Archive" onclick={archiveSelected}><Icon name="archive" size={17} /></button>
         <button type="button" class="icon-btn" title={hint("Delete", "delete")} aria-label="Delete" onclick={trashSelected}><Icon name="trash" size={17} /></button>
@@ -94,7 +102,7 @@
         {/if}
         <button type="button" class="icon-btn" class:flagged title={hint("Flag", "toggleFlag")} aria-label="Flag" onclick={toggleFlag}><Icon name="flag" size={17} /></button>
         <span class="sep"></span>
-        <button type="button" class="icon-btn" title="More actions" aria-label="More actions" onclick={(e) => readerMoreMenu(e.currentTarget)}><Icon name="more" size={17} /></button>
+        <button type="button" class="icon-btn" title="More actions" aria-label="More actions" disabled={!d} onclick={(e) => readerMoreMenu(e.currentTarget)}><Icon name="more" size={17} /></button>
       </div>
     {/if}
   </header>
@@ -150,7 +158,51 @@
       <button type="button" class="link" onclick={clearSelection}>Clear selection</button>
     </div>
   {:else if !showEmail && ui.detailLoading}
-    <div class="center"><span class="spinner"></span></div>
+    <div class="col-scroll-wrap">
+      <div class="col-scroll content" use:overlayScroll>
+        <article class="loading-article">
+          {#if loadingSummary}
+            {@const m = loadingSummary}
+            {@const acc = accountById(m.accountId)}
+            <h2>{m.subject || "(no subject)"}</h2>
+            <div class="loading-msg">
+              <div class="loading-meta">
+                <div class="loading-avatar">
+                  <Avatar name={m.fromName} email={m.fromAddr} size={38} lookup={roleOf(m) !== "junk"} />
+                </div>
+                <div class="loading-who">
+                  <div class="loading-line">
+                    {#if roleOf(m) === "drafts"}<span class="loading-draft">Draft</span>{/if}
+                    <span class="loading-name">{displayName(m.fromName, m.fromAddr)}</span>
+                    {#if m.fromName}<span class="loading-addr">{m.fromAddr}</span>{/if}
+                  </div>
+                  <div class="loading-to-skel" aria-hidden="true"><span class="skel"></span></div>
+                </div>
+                <div class="loading-when" title={longDate(m.date)}>
+                  <div>{shortDate(m.date)}</div>
+                  {#if acc && ui.accounts.length > 1}
+                    <div class="loading-acc" title={acc.email}><span class="loading-acc-bar" style:background={acc.color || "var(--muted)"}></span>{accountLabel(acc)}</div>
+                  {/if}
+                </div>
+              </div>
+              <BodySkeleton />
+            </div>
+          {:else}
+            <div class="loading-subj-skel" aria-hidden="true"><span class="skel"></span></div>
+            <div class="loading-msg">
+              <div class="loading-meta" aria-hidden="true">
+                <span class="skel loading-avatar-skel"></span>
+                <div class="loading-who">
+                  <div class="loading-name-skel"><span class="skel"></span></div>
+                  <div class="loading-to-skel"><span class="skel"></span></div>
+                </div>
+              </div>
+              <BodySkeleton />
+            </div>
+          {/if}
+        </article>
+      </div>
+    </div>
   {:else if !showEmail && ui.detailError}
     <div class="center error-state">
       <div class="error">{ui.detailError}</div>
@@ -335,12 +387,25 @@
   }
   .error-state { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 40px; }
   .error { max-width: 420px; text-align: center; font-size: 13px; color: var(--danger); }
-  .spinner {
-    width: 20px;
-    height: 20px;
-    border-radius: 50%;
-    border: 2px solid var(--line-strong);
-    border-top-color: var(--muted);
-    animation: spin 0.8s linear infinite;
+  .loading-msg { padding: 16px 0 22px; }
+  .loading-meta { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 18px; }
+  .loading-avatar { flex: none; display: grid; }
+  .loading-who { flex: 1; min-width: 80px; }
+  .loading-line { display: flex; align-items: baseline; gap: 8px; min-width: 0; overflow: hidden; }
+  .loading-draft { color: var(--danger); font-weight: 600; margin-right: 4px; }
+  .loading-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none; max-width: 100%; }
+  .loading-addr { color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .loading-when { flex: none; text-align: right; color: var(--muted); font-size: 12.5px; white-space: nowrap; padding-top: 2px; font-variant-numeric: tabular-nums; }
+  .loading-acc { display: flex; align-items: center; justify-content: flex-end; gap: 5px; margin-top: 3px; font-size: 11.5px; }
+  .loading-acc-bar { width: 3px; height: 9px; border-radius: 2px; flex: none; }
+  .loading-to-skel { display: flex; align-items: center; height: 19px; margin-top: 2px; }
+  .loading-to-skel .skel { width: 160px; max-width: 60%; height: 11px; }
+  .loading-subj-skel { margin: 0 0 14px; padding: 3px 0; }
+  .loading-subj-skel .skel { width: 58%; max-width: 420px; height: 22px; border-radius: 6px; }
+  .loading-avatar-skel { flex: none; width: 38px; height: 38px; border-radius: 50%; }
+  .loading-name-skel { display: flex; align-items: center; height: 20px; }
+  .loading-name-skel .skel { width: 210px; max-width: 75%; height: 13px; }
+  @container (max-width: 520px) {
+    .loading-meta { gap: 10px; }
   }
 </style>

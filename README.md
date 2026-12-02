@@ -5,28 +5,38 @@
 <h1 align="center">Mailvern</h1>
 
 <p align="center">
-  A fast IMAP mail client for macOS.<br>
+  Fast, local-first IMAP email client for macOS — zero telemetry, BYOK AI, and a full local MCP server.<br>
   <a href="https://github.com/geraeldo/mailvern/releases/latest"><b>Download for macOS</b></a>
 </p>
 
-- **Local first.** Your mail is cached on your Mac, so lists and search never wait on the network.
-- **AI search.** Ask a question about your mail and get an answer with sources, using your own API key from OpenRouter, Anthropic, OpenAI, Google Gemini and many more.
-- **MCP support.** Coding agents like Claude Code, Codex and Opencode can search your mail and save drafts, with your approval.
+- **Local first & lightweight.** Built with Rust and Tauri (not Electron). Your mail is cached locally in SQLite, so lists and search never wait on the network.
+- **Zero telemetry.** No analytics, no crash reporting, no account, and no Mailvern servers. Mailvern connects directly to your mail servers and—only when you invoke AI—your chosen AI provider.
+- **BYOK AI.** Ask questions about your mail with cited answers, rephrase drafts, and draft rules using your own API key from OpenRouter, Anthropic, OpenAI, Google Gemini, and more.
+- **Full local MCP server.** Let coding agents like Claude Code, Codex, and OpenCode search and organize mail, read attachments, manage drafts and rules, send mail, and even configure Mailvern—gated by per-account approval controls.
 
 ## Features
 
-- Unified inbox across accounts, with Unread and Flagged views
+- Unified inbox across accounts, with Unread, Flagged, and Saved Search views
 - Push mail through IMAP IDLE
 - Conversations grouped across folders
 - Instant local search with operators (`from:`, `is:unread`, `has:attachment`, …), plus server results
-- Undo Send, Send Later and drafts saved as you type
+- Undo Send, Send Later, drafts saved as you type, Markdown shortcuts, and plain-text paste
 - Snooze
-- Rules that file, flag, forward and answer new mail
-- Remote image and tracker blocking, and phishing warnings
+- Rules that file, flag, forward, and answer new mail (with AI rule drafting)
+- Sandboxed email rendering, remote image and tracker blocking, and phishing warnings
 - Calendar invites with RSVP
 - Rephrase with AI in the composer
 - Per-account notifications and Dock badge
-- Light and dark themes, and shortcuts you can rebind
+- Light and dark themes, rebindable shortcuts, and built-in auto-updates
+
+## MCP for AI agents
+
+Enable **Settings › Agent access** to run Mailvern's local MCP server (`http://127.0.0.1:47823/mcp`, Streamable HTTP, bearer-token protected) while the app is open:
+
+- **Read & search:** Local and server search, message counts/grouping, full threads, and attachment reading (PDF, Office documents, images, text).
+- **Drafts, triage, rules & sending:** Create/edit drafts, archive/move/flag/snooze/trash messages, manage mail rules, and send mail (routed through Undo Send when enabled).
+- **App & AI configuration (opt-in):** Optionally let agents inspect and update preferences, notifications, shortcuts, accounts, custom folders, saved searches, and AI providers/models/API keys.
+- **Built-in guardrails:** Per-account **Ask before acting** vs. **Run automatically** modes, Spam and Trash hidden by default to defend against prompt injection (opt-in per request), and destructive actions (deleting accounts or folders) always queued for manual approval.
 
 ## Install
 
@@ -93,17 +103,18 @@ cargo run -p mail-mcp --example serve
 - Tauri 2 shell (`src-tauri`) with a Svelte UI (`src`).
 - MCP server (`crates/mail-mcp`), served by the app at `http://127.0.0.1:47823/mcp` only while it's open and only to requests with its access token.
 
-## Your data
+## Your data & privacy
 
-- Accounts, signatures and the mail cache live in `~/Library/Application Support/app.mailvern/mailvern.db`. Passwords and AI API keys are in the macOS Keychain (service "Mailvern"), never in the database. Replacing the app never touches either.
-- AI requests go straight from the app to the provider you picked, only when you use AI.
+- **Zero telemetry:** Mailvern collects no analytics, usage metrics, or crash reports, and has no backend servers.
+- **Direct network traffic only:** Mail connects directly to your IMAP/SMTP servers. AI requests go straight to the provider you picked, only when you use AI. Sender logos/BIMI icons (optional) are fetched directly from the sender's own domain rather than a third-party icon proxy. Update checks query GitHub Releases.
+- **Local storage & Keychain:** Accounts, signatures, and the mail cache live in `~/Library/Application Support/app.mailvern/mailvern.db`. Passwords and AI API keys are stored in the macOS Keychain (service "Mailvern"), never in the database. Replacing the app never touches either.
 - The database is versioned with `PRAGMA user_version`. On launch, any pending upgrades run in order, each in its own transaction. Before upgrading, a backup is written next to the database as `mailvern.v<old>.bak`.
 - A database from a newer Mailvern is refused, not modified.
 - Never change the bundle identifier `app.mailvern`. It decides where the data lives.
 
 ### Changing the schema
 
-Append a new entry to `MIGRATIONS` in `crates/mail-core/src/db.rs`, for example `ALTER TABLE ... ADD COLUMN ...`. Never edit or reorder an entry that has shipped. Run `cargo test -p mail-core`.
+Append a new entry to `MIGRATIONS` in `crates/mail-core/src/db/migrations.rs`, for example `ALTER TABLE ... ADD COLUMN ...`. Never edit or reorder an entry that has shipped. Run `cargo test -p mail-core`.
 
 ## License
 

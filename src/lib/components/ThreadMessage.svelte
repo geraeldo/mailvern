@@ -3,6 +3,7 @@
   import Icon from "./Icon.svelte";
   import MailFrame from "./MailFrame.svelte";
   import CalendarCard from "./CalendarCard.svelte";
+  import BodySkeleton from "./BodySkeleton.svelte";
   import { ui, compose, accountById, accountLabel, isSenderTrusted, shouldStripTrackers, trustSender, trustDomain, toast, roleOf, editDraft, myEmails } from "../state.svelte";
   import { api, type Addr, type Summary } from "../api";
   import { longDate, shortDate, displayName, fileSize } from "../format";
@@ -182,6 +183,8 @@
           <div class="to">
             to {#if d.to.length}{@render names(d.to)}{:else}undisclosed recipients{/if}{#if d.cc.length}, cc {@render names(d.cc)}{/if}{#if d.bcc.length}, bcc {@render names(d.bcc)}{/if}
           </div>
+        {:else if !error}
+          <div class="to-skel" aria-hidden="true"><span class="skel"></span></div>
         {/if}
       </div>
       <div class="when" title={longDate(m.date)}>
@@ -272,7 +275,7 @@
         <button type="button" class="link" onclick={retry}>Try again</button>
       </div>
     {:else}
-      <div class="loading"><span class="spinner"></span></div>
+      <BodySkeleton />
     {/if}
   {/if}
 </div>
@@ -392,13 +395,6 @@
     .paper:not(.plain) { padding: 16px 18px; background: #fff; }
   }
   .err { display: flex; align-items: center; gap: 10px; color: var(--danger); font-size: 13px; padding: 8px 0; }
-  .loading { display: grid; place-items: center; height: 80px; }
-  .spinner {
-    width: 18px;
-    height: 18px;
-    border-radius: 50%;
-    border: 2px solid var(--line-strong);
-    border-top-color: var(--muted);
-    animation: spin 0.8s linear infinite;
-  }
+  .to-skel { display: flex; align-items: center; height: 19px; margin-top: 2px; }
+  .to-skel .skel { width: 160px; max-width: 60%; height: 11px; }
 </style>
