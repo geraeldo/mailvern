@@ -469,7 +469,7 @@
     }
   }
 
-  /** What rephrasing knows about this message: who it's between and what it replies to. */
+  /** What rephrasing knows about this message: who it's between, what it replies to, and attached files. */
   function rephraseContext(): RephraseContext {
     return {
       subject,
@@ -477,6 +477,7 @@
       to,
       cc,
       source: src,
+      attachments: files.length ? [...files] : undefined,
     };
   }
 
@@ -540,7 +541,7 @@
     </header>
 
     <div class="compose-content" class:hidden={minimized}>
-    <div class="fields">
+    <div class="fields scroll">
       {#if identities.length > 1}
         <div class="from">
           <span class="label">From</span>
@@ -580,10 +581,10 @@
     </div>
 
     <div class="body">
-      <Editor bind:el={editorEl} html={initialHtml} oninput={changed}>
+      <Editor bind:el={editorEl} html={initialHtml} minHeight={0} oninput={changed}>
         {#snippet aboveBar()}
           {#if files.length}
-            <div class="files">
+            <div class="files scroll">
               {#each files as f (f.path)}
                 <span class="file" title={f.name}>
                   <span class="ficon"><Icon name="file" size={14} /></span>
@@ -713,7 +714,7 @@
   header { display: flex; align-items: center; gap: 2px; height: 46px; margin-right: -6px; flex: none; }
   .title { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
   .saved { flex: none; margin: 0 6px; color: var(--muted); font-size: 12px; }
-  .fields { flex: none; }
+  .fields { flex: none; max-height: 45%; overflow-y: auto; }
   .from {
     display: flex;
     align-items: center;
@@ -779,7 +780,7 @@
     border-top-color: #fff;
     animation: spin 0.8s linear infinite;
   }
-  .files { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 0 10px; border-top: 1px solid var(--line); }
+  .files { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 0 10px; border-top: 1px solid var(--line); max-height: 92px; overflow-y: auto; flex: none; }
   .file {
     display: inline-flex;
     align-items: center;

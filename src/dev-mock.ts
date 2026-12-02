@@ -461,6 +461,10 @@ export function installMock() {
       case "summaries": return args.ids.map((id: number) => messages.find((m) => m.id === id)).filter(Boolean);
       case "attachment_content":
         return { kind: "text", filename: "Q4-agenda.pdf", mime: "application/pdf", format: "pdf", text: "--- Page 1 ---\nINVOICE #2041\nAmount due: $1,240.00\nDue: 14 days from receipt", totalChars: 72, offset: 0, parts: 1 };
+      case "file_content": {
+        const name = String(args?.path ?? "attachment").split(/[\\/]/).pop() || "attachment";
+        return { kind: "text", filename: name, mime: "text/plain", format: "text", text: `Sample extracted text from ${name}.`, totalChars: 30 + name.length, offset: 0, parts: null };
+      }
       case "ai_key": {
         const p = args?.provider || "openrouter";
         const k = settings[`__ai_key_${p}`] ?? (p === "openrouter" ? settings.__ai_key : null) ?? null;

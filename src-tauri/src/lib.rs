@@ -435,6 +435,7 @@ pub fn run() {
             commands::group_mail,
             commands::summaries,
             commands::attachment_content,
+            commands::file_content,
             commands::ai_key,
             commands::set_ai_key,
             ai_http::ai_fetch,

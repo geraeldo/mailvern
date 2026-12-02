@@ -372,6 +372,8 @@ export const api = {
   summaries: (ids: number[]) => invoke<Summary[]>("summaries", { ids }),
   attachmentContent: (id: number, index: number, offset = 0, maxChars = 20000) =>
     invoke<AttachmentContent>("attachment_content", { id, index, offset, maxChars }),
+  fileContent: (path: string, offset = 0, maxChars = 20000) =>
+    invoke<AttachmentContent>("file_content", { path, offset, maxChars }),
   aiKey: (provider?: string) => invoke<string | null>("ai_key", { provider: provider ?? null }),
   setAiKey: (key: string, provider?: string) => invoke<void>("set_ai_key", { key, provider: provider ?? null }),
   loadOlder: (view: MailView) => invoke<number>("load_older", { view }),

@@ -11,6 +11,16 @@ pub async fn attachment_content(engine: E<'_>, id: i64, index: usize, offset: Op
     engine.attachment_content(id, index, offset.unwrap_or(0), max).await.map_err(err)
 }
 
+#[tauri::command]
+pub async fn file_content(path: String, offset: Option<usize>, max_chars: Option<usize>) -> R<AttachmentContent> {
+    let max = max_chars.unwrap_or(20_000).clamp(500, 200_000);
+    let offset = offset.unwrap_or(0);
+    tokio::task::spawn_blocking(move || mail_core::extract::file_content(Path::new(&path), offset, max))
+        .await
+        .map_err(|_| "Reading file failed".to_string())?
+        .map_err(err)
+}
+
 /// Atomically creates a new file in `dir` without overwriting existing files or following
 /// dangling symlinks (`O_CREAT | O_EXCL`), picking a numbered suffix on collisions.
 pub(super) fn write_unique_file(dir: &Path, name: &str, bytes: &[u8]) -> R<PathBuf> {

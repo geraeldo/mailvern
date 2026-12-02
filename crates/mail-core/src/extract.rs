@@ -178,39 +178,80 @@ fn extract_isolated(kind: &str, bytes: &[u8]) -> Result<(String, Option<usize>)>
 /// characters), at most `max_chars` of it, so long documents can be read in parts.
 pub fn attachment_content(raw: &[u8], index: usize, offset: usize, max_chars: usize) -> Result<AttachmentContent> {
     let (filename, mime, bytes) = parse::attachment_part(raw, index).ok_or_else(|| anyhow!("No attachment {index} in this message"))?;
+    Ok(extract_bytes(&filename, &mime, &bytes, offset, max_chars))
+}
+
+/// Extracts readable text (or base64 image) from a local file path, e.g. a draft attachment.
+pub fn file_content(path: &Path, offset: usize, max_chars: usize) -> Result<AttachmentContent> {
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("attachment")
+        .to_string();
+    let file = std::fs::File::open(path).map_err(|e| anyhow!("Couldn't open {filename}: {e}"))?;
+    let meta = file.metadata().map_err(|e| anyhow!("Couldn't inspect {filename}: {e}"))?;
+    if !meta.is_file() {
+        return Err(anyhow!("{filename} is not a regular file."));
+    }
+    if meta.len() > MAX_WORKER_INPUT {
+        return Ok(AttachmentContent::Unsupported {
+            filename,
+            mime: "application/octet-stream".into(),
+            size: meta.len() as usize,
+            reason: "This file is too large to read safely (exceeds 32 MB).".into(),
+        });
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_WORKER_INPUT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| anyhow!("Couldn't read {filename}: {e}"))?;
+    if bytes.len() as u64 > MAX_WORKER_INPUT {
+        return Ok(AttachmentContent::Unsupported {
+            filename,
+            mime: "application/octet-stream".into(),
+            size: bytes.len(),
+            reason: "This file is too large to read safely (exceeds 32 MB).".into(),
+        });
+    }
+    Ok(extract_bytes(&filename, "application/octet-stream", &bytes, offset, max_chars))
+}
+
+/// Extracts readable text or image data from raw attachment bytes.
+pub fn extract_bytes(filename: &str, mime: &str, bytes: &[u8], offset: usize, max_chars: usize) -> AttachmentContent {
     let ext = filename.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     let size = bytes.len();
     let unsupported = |reason: &str| AttachmentContent::Unsupported {
-        filename: filename.clone(),
-        mime: mime.clone(),
+        filename: filename.to_string(),
+        mime: mime.to_string(),
         size,
         reason: reason.to_string(),
     };
 
-    if let Some(img) = image_mime(&mime, &ext) {
+    if let Some(img) = image_mime(mime, &ext) {
         if size > MAX_IMAGE {
-            return Ok(unsupported("The image is larger than 20 MB."));
+            return unsupported("The image is larger than 20 MB.");
         }
-        return Ok(AttachmentContent::Image {
-            filename,
+        return AttachmentContent::Image {
+            filename: filename.to_string(),
             mime: img.to_string(),
-            data: base64::engine::general_purpose::STANDARD.encode(&bytes),
+            data: base64::engine::general_purpose::STANDARD.encode(bytes),
             size,
-        });
+        };
     }
 
     let extracted: Result<Option<(String, String, Option<usize>)>> = (|| {
-        Ok(Some(match (mime.as_str(), ext.as_str()) {
+        Ok(Some(match (mime, ext.as_str()) {
             ("application/pdf", _) | (_, "pdf") => {
-                let (text, parts) = extract_isolated("pdf", &bytes)?;
+                let (text, parts) = extract_isolated("pdf", bytes)?;
                 ("pdf".into(), text, parts)
             }
             (m, e) if e == "docx" || m.contains("wordprocessingml") => {
-                let (text, parts) = extract_isolated("docx", &bytes)?;
+                let (text, parts) = extract_isolated("docx", bytes)?;
                 ("docx".into(), text, parts)
             }
             (m, e) if e == "pptx" || m.contains("presentationml") => {
-                let (text, parts) = extract_isolated("pptx", &bytes)?;
+                let (text, parts) = extract_isolated("pptx", bytes)?;
                 ("pptx".into(), text, parts)
             }
             (m, e)
@@ -219,13 +260,13 @@ pub fn attachment_content(raw: &[u8], index: usize, offset: usize, max_chars: us
                     || m == "application/vnd.ms-excel"
                     || m == "application/vnd.oasis.opendocument.spreadsheet" =>
             {
-                let (text, parts) = extract_isolated("spreadsheet", &bytes)?;
+                let (text, parts) = extract_isolated("spreadsheet", bytes)?;
                 ("spreadsheet".into(), text, parts)
             }
-            ("message/rfc822", _) | (_, "eml") => ("email".into(), email_text(&bytes), None),
-            (m, e) if m == "text/html" || matches!(e, "html" | "htm") => ("html".into(), html_text(&String::from_utf8_lossy(&bytes)), None),
-            (m, e) if m == "application/zip" || e == "zip" => ("zip listing".into(), zip_listing(&bytes)?, None),
-            (m, e) if is_text(m, e) => ("text".into(), String::from_utf8_lossy(&bytes).replace("\r\n", "\n"), None),
+            ("message/rfc822", _) | (_, "eml") => ("email".into(), email_text(bytes), None),
+            (m, e) if m == "text/html" || matches!(e, "html" | "htm") => ("html".into(), html_text(&String::from_utf8_lossy(bytes)), None),
+            (m, e) if m == "application/zip" || e == "zip" => ("zip listing".into(), zip_listing(bytes)?, None),
+            (m, e) if is_text(m, e) => ("text".into(), String::from_utf8_lossy(bytes).replace("\r\n", "\n"), None),
             _ => return Ok(None),
         }))
     })();
@@ -235,10 +276,18 @@ pub fn attachment_content(raw: &[u8], index: usize, offset: usize, max_chars: us
             let total_chars = text.chars().count();
             let offset = offset.min(total_chars);
             let text: String = text.chars().skip(offset).take(max_chars.max(1)).collect();
-            Ok(AttachmentContent::Text { filename, mime, format, text, total_chars, offset, parts })
+            AttachmentContent::Text {
+                filename: filename.to_string(),
+                mime: mime.to_string(),
+                format,
+                text,
+                total_chars,
+                offset,
+                parts,
+            }
         }
-        Ok(None) => Ok(unsupported(&format!("Mailvern can't read {} files.", if ext.is_empty() { mime.clone() } else { format!(".{ext}") }))),
-        Err(e) => Ok(unsupported(&format!("{e:#}"))),
+        Ok(None) => unsupported(&format!("Mailvern can't read {} files.", if ext.is_empty() { mime.to_string() } else { format!(".{ext}") })),
+        Err(e) => unsupported(&format!("{e:#}")),
     }
 }
 
@@ -715,5 +764,33 @@ mod tests {
         let bad: WorkerOutput = serde_json::from_slice(&bad_out).unwrap();
         assert!(!bad.ok);
         assert!(bad.error.as_deref().unwrap_or("").contains("PDF"));
+    }
+
+    #[test]
+    fn file_content_reads_local_files() {
+        let dir = std::env::temp_dir().join(format!("mailvern-extract-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let txt = dir.join("notes.txt");
+        std::fs::write(&txt, "Line 1\r\nLine 2").unwrap();
+        match file_content(&txt, 0, 100).unwrap() {
+            AttachmentContent::Text { filename, format, text, total_chars, .. } => {
+                assert_eq!(filename, "notes.txt");
+                assert_eq!(format, "text");
+                assert_eq!(text, "Line 1\nLine 2");
+                assert_eq!(total_chars, 13);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let png = dir.join("pic.png");
+        std::fs::write(&png, b"\x89PNG").unwrap();
+        assert!(matches!(file_content(&png, 0, 100).unwrap(), AttachmentContent::Image { mime, .. } if mime == "image/png"));
+
+        let bin = dir.join("blob.bin");
+        std::fs::write(&bin, b"\x00\x01").unwrap();
+        assert!(matches!(file_content(&bin, 0, 100).unwrap(), AttachmentContent::Unsupported { .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
