@@ -48,6 +48,17 @@ const PERSONAL: &[&str] = &[
 ];
 const PERSONAL_LABELS: &[&str] = &["yahoo", "hotmail", "outlook", "live", "gmx", "yandex", "rediffmail"];
 
+/// Returns true if `domain` belongs to a shared personal/public email provider (Gmail, Outlook, Yahoo…).
+pub fn is_shared_email_domain(domain: &str) -> bool {
+    let d = domain.trim().trim_start_matches('@').trim_end_matches('.').to_ascii_lowercase();
+    if d.is_empty() || !d.contains('.') {
+        return false;
+    }
+    let org = org_domain(&d);
+    let first = org.split('.').next().unwrap_or("");
+    PERSONAL.contains(&org) || PERSONAL_LABELS.contains(&first)
+}
+
 /// The domain to look up for an address, or None when it gets no picture.
 pub fn icon_domain(addr: &str) -> Option<String> {
     let domain = addr.rsplit('@').next()?.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -59,9 +70,7 @@ pub fn icon_domain(addr: &str) -> Option<String> {
     {
         return None;
     }
-    let org = org_domain(&domain);
-    let first = org.split('.').next().unwrap_or("");
-    if PERSONAL.contains(&org) || PERSONAL_LABELS.contains(&first) {
+    if is_shared_email_domain(&domain) {
         return None;
     }
     Some(domain)

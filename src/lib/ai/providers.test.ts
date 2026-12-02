@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { PROVIDERS, SUPPORTED_APIS, getProvider } from "./providers";
 
@@ -19,6 +22,15 @@ describe("AI providers", () => {
         expect(SUPPORTED_APIS.has(m.api), `${p.id}/${m.id} has unsupported api ${m.api}`).toBe(true);
         expect(m.baseUrl.startsWith("https://"), `${p.id}/${m.id} should use https`).toBe(true);
       }
+    }
+  });
+
+  it("keeps embedded Rust pi-ai catalog in sync with PROVIDERS", () => {
+    const gz = readFileSync(resolve(process.cwd(), "crates/mail-core/src/ai_catalog.json.gz"));
+    const catalog = JSON.parse(gunzipSync(gz).toString("utf8")) as { id: string; models: { id: string }[] }[];
+    expect(catalog.map((p) => p.id)).toEqual(PROVIDERS.map((p) => p.id));
+    for (const p of catalog) {
+      expect(p.models.length, `${p.id} in embedded catalog should have models`).toBeGreaterThan(0);
     }
   });
 });

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import { ask } from "@tauri-apps/plugin-dialog";
-  import { api, type AgentAccess, type AgentAction, type AgentMode, type Folder } from "../api";
+  import { api, type AgentAccess, type AgentAction, type AgentMode, type AgentSettingsMode, type Folder } from "../api";
   import { shortDate } from "../format";
   import { ui, accountById, accountLabel, loadPendingAgentActions, toast } from "../state.svelte";
   import Icon from "./Icon.svelte";
@@ -25,6 +25,9 @@
   let card = $state<HTMLElement>();
   let approvalRadio = $state<HTMLInputElement>();
   let autoRadio = $state<HTMLInputElement>();
+  let settingsOffRadio = $state<HTMLInputElement>();
+  let settingsApprovalRadio = $state<HTMLInputElement>();
+  let settingsAutoRadio = $state<HTMLInputElement>();
   let expandedFolders = $state<Record<number, boolean>>({});
 
   const isAccountAllowed = (accountId: number): boolean =>
@@ -127,6 +130,34 @@
         cancelLabel: "Cancel",
       },
     );
+  }
+
+  async function confirmSettingsAuto(): Promise<boolean> {
+    return ask(
+      "Connected agents will be able to change Mailvern's preferences, signatures, shortcuts, accounts, folders, and AI models & API keys without asking. Deleting accounts or folders still waits for your approval. Mail is untrusted text—only turn this on if you trust the agents you've connected.",
+      {
+        title: "Let agents change app & account settings automatically?",
+        kind: "warning",
+        okLabel: "Allow",
+        cancelLabel: "Cancel",
+      },
+    );
+  }
+
+  async function pickSettingsMode(mode: AgentSettingsMode) {
+    if (!access || access.settingsMode === mode || busy) return;
+    const wasEnabled = access.settingsMode !== "off";
+    if (mode === "auto") {
+      if (!(await confirmSettingsAuto())) {
+        if (settingsOffRadio) settingsOffRadio.checked = access.settingsMode === "off";
+        if (settingsApprovalRadio) settingsApprovalRadio.checked = access.settingsMode === "approval";
+        if (settingsAutoRadio) settingsAutoRadio.checked = access.settingsMode === "auto";
+        return;
+      }
+    }
+    await change(api.setAgentSettingsMode(mode));
+    const isEnabled = mode !== "off";
+    if (!failed && wasEnabled !== isEnabled && access?.running) reconnectHint = true;
   }
 
   async function pickDefaultMode(mode: AgentMode) {
@@ -256,11 +287,31 @@
       case "updateRule":
       case "deleteRule": return "filter";
       case "allowFolders": return "shieldAlert";
+      case "updateSettings": return "settings";
+      case "updateShortcuts": return "keyboard";
+      case "addAccount":
+      case "updateAccount":
+      case "deleteAccount":
+      case "reorderAccounts": return "at";
+      case "createFolder":
+      case "renameFolder":
+      case "deleteFolder":
+      case "reorderFolders": return "folder";
+      case "saveSavedSearch":
+      case "deleteSavedSearch": return "search";
+      case "updateAiSettings":
+      case "setAiKey": return "sparkle";
       default: return "code";
     }
   }
 
-  const isDestructive = (kind: string) => kind === "trash" || kind === "deleteDraft" || kind === "deleteRule";
+  const isDestructive = (kind: string) =>
+    kind === "trash" ||
+    kind === "deleteDraft" ||
+    kind === "deleteRule" ||
+    kind === "deleteAccount" ||
+    kind === "deleteFolder" ||
+    kind === "deleteSavedSearch";
 
   function statusLabel(status: AgentAction["status"]): string {
     switch (status) {
@@ -564,8 +615,54 @@
       <p class="hint">Spam and Trash stay hidden by default to protect against prompt injection. Agents can ask you to include them when needed.</p>
     {/if}
 
+    <h3 class="subhead">App &amp; settings</h3>
+    <div class="list-card">
+      <label class="row interactive">
+        <input
+          bind:this={settingsOffRadio}
+          type="radio"
+          name="mcp-settings-mode"
+          value="off"
+          checked={access.settingsMode === "off"}
+          disabled={busy}
+          onchange={() => pickSettingsMode("off")} />
+        <span class="text">
+          <span class="label">Off</span>
+          <span class="detail">Agents can't read or change preferences, signatures, shortcuts, accounts, or AI settings.</span>
+        </span>
+      </label>
+      <label class="row interactive">
+        <input
+          bind:this={settingsApprovalRadio}
+          type="radio"
+          name="mcp-settings-mode"
+          value="approval"
+          checked={access.settingsMode === "approval"}
+          disabled={busy}
+          onchange={() => pickSettingsMode("approval")} />
+        <span class="text">
+          <span class="label">Ask before changing</span>
+          <span class="detail">Agents can read settings (passwords and API keys hidden) and queue changes for your approval.</span>
+        </span>
+      </label>
+      <label class="row interactive">
+        <input
+          bind:this={settingsAutoRadio}
+          type="radio"
+          name="mcp-settings-mode"
+          value="auto"
+          checked={access.settingsMode === "auto"}
+          disabled={busy}
+          onchange={() => pickSettingsMode("auto")} />
+        <span class="text">
+          <span class="label">Run automatically</span>
+          <span class="detail">Agents can change preferences, signatures, shortcuts, accounts, and AI models &amp; keys right away. Deleting accounts or folders still waits for your approval.</span>
+        </span>
+      </label>
+    </div>
+
     {#if reconnectHint}
-      <p class="hint">Reconnect already-running agents if you want them to discover the sending tools.</p>
+      <p class="hint">Reconnect already-running agents if you want them to discover newly enabled tools.</p>
     {/if}
   </section>
 {/if}

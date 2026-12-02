@@ -9,6 +9,7 @@
     "build": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "test": "vitest run",
+    "sync:ai-catalog": "node scripts/sync-ai-catalog.mjs",
     "tauri": "tauri",
     "release": "bash scripts/release.sh"
   },

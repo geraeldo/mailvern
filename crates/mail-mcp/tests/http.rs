@@ -96,7 +96,7 @@ async fn approval_mode_queues_rule_and_mail_changes_and_blocks_sending() {
     assert!(err && out.contains("unknown field"), "{out}");
 
     // Approving creates the rule live without waiting for a second approval.
-    engine.approve_agent_action(qid).unwrap();
+    engine.approve_agent_action(qid).await.unwrap();
     let (out, _) = tool(addr, "list_rules", json!({})).await;
     assert!(out.starts_with("1 rules") && out.contains("(on, every account, added by agent)"), "{out}");
     let rid = rule_id(&out);
@@ -107,7 +107,7 @@ async fn approval_mode_queues_rule_and_mail_changes_and_blocks_sending() {
 
     let (out, err) = tool(addr, "update_rule", json!({ "id": rid, "name": "Forward Stripe receipts" })).await;
     assert!(!err && out.contains("Queued for approval (#"), "{out}");
-    engine.approve_agent_action(queued_id(&out)).unwrap();
+    engine.approve_agent_action(queued_id(&out)).await.unwrap();
     assert_eq!(engine.rule(rid).unwrap().name, "Forward Stripe receipts");
 
     let (out, err) = tool(addr, "delete_rule", json!({ "id": rid })).await;
@@ -224,7 +224,7 @@ async fn per_account_permissions_allow_auto_on_one_account_while_protecting_anot
     .await;
     assert!(!err && out.contains("Queued for approval (#"), "{out}");
     let allow_qid = queued_id(&out);
-    engine.approve_agent_action(allow_qid).unwrap();
+    engine.approve_agent_action(allow_qid).await.unwrap();
 
     // Now Trash is readable, and the Trash guard still refuses re-trashing messages already in Trash.
     let (found_trash, err) = tool(addr, "search_mail", json!({ "folder": "trash", "accountId": personal_id })).await;
@@ -520,7 +520,7 @@ async fn mcp_hides_spam_trash_by_default_allows_request_and_enforces_allowlists(
     assert!(!err && req2.contains(&format!("Already queued for approval (#{qid})")), "{req2}");
 
     // Approve access -> Spam is now searchable and readable.
-    engine.approve_agent_action(qid).unwrap();
+    engine.approve_agent_action(qid).await.unwrap();
     let (found, err) = tool(addr, "search_mail", json!({ "folder": "junk", "accountId": vault_id })).await;
     assert!(!err && found.contains("Reset code 999"), "{found}");
     let (read, err) = tool(addr, "read_message", json!({ "id": spam_msg_id })).await;
@@ -541,6 +541,261 @@ async fn mcp_hides_spam_trash_by_default_allows_request_and_enforces_allowlists(
     assert!(err && out.contains("not shared with agents"), "{out}");
     let (out, err) = tool(addr, "read_message", json!({ "id": spam_msg_id })).await;
     assert!(err && out.contains("not accessible"), "{out}");
+
+    drop(server);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn settings_tools_gate_by_permission_and_queue_in_approval_mode() {
+    let (server, engine, dir) = start().await;
+    let addr = server.addr();
+
+    // Off by default: settings tools are absent from tools/list and refused if called directly.
+    let listed = rpc(addr, "tools/list", json!({})).await;
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(!names.contains(&"get_settings"));
+    let (out, err) = tool(addr, "get_settings", json!({})).await;
+    assert!(err && out.contains("App & settings access is off"), "{out}");
+
+    // Enable Approval mode -> settings tools appear, reads run, writes queue.
+    engine.set_agent_settings_mode(mail_core::model::AgentSettingsMode::Approval).unwrap();
+    let listed = rpc(addr, "tools/list", json!({})).await;
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"get_settings") && names.contains(&"update_account") && names.contains(&"delete_account"));
+
+    let (cur, err) = tool(addr, "get_settings", json!({})).await;
+    assert!(!err && cur.contains("Theme: system") && cur.contains("Default Dock badge (badgeMode): new"), "{cur}");
+
+    // Validation rejects invalid settings up front before queueing.
+    let (bad, err) = tool(addr, "update_settings", json!({ "addTrustedSenders": ["@gmail.com"] })).await;
+    assert!(err && bad.contains("shared email provider"), "{bad}");
+
+    // Update settings queues in Approval mode and applies upon approval.
+    let (out, err) = tool(
+        addr,
+        "update_settings",
+        json!({ "theme": "dark", "badgeMode": "all", "undoSend": 20, "addTrustedSenders": ["stripe.com"] }),
+    )
+    .await;
+    assert!(!err && out.contains("Queued for approval (#"), "{out}");
+    assert_eq!(engine.setting("theme").unwrap(), None);
+    engine.approve_agent_action(queued_id(&out)).await.unwrap();
+    assert_eq!(engine.setting("theme").unwrap().as_deref(), Some("dark"));
+    assert_eq!(engine.setting("badge_mode").unwrap().as_deref(), Some("all"));
+    assert_eq!(engine.setting("undo_send").unwrap().as_deref(), Some("20"));
+    assert!(engine.setting("trusted_senders").unwrap().unwrap().contains("@stripe.com"));
+
+    // Shortcuts: read defaults, queue rebind, approve.
+    let (sc, err) = tool(addr, "get_shortcuts", json!({})).await;
+    assert!(!err && sc.contains("archive: e"), "{sc}");
+    let (out, err) = tool(addr, "update_shortcuts", json!({ "bind": [{ "action": "archive", "combo": "mod+shift+e" }] })).await;
+    assert!(!err && out.contains("Queued for approval (#"), "{out}");
+    engine.approve_agent_action(queued_id(&out)).await.unwrap();
+    let (sc2, err) = tool(addr, "get_shortcuts", json!({})).await;
+    assert!(!err && sc2.contains("archive: e, mod+shift+e"), "{sc2}");
+
+    // Accounts: update signature (sanitized) & notification settings via approval queue.
+    let acc_id = engine.accounts().unwrap()[0].id;
+    let (accs, err) = tool(addr, "list_accounts", json!({})).await;
+    assert!(!err && accs.contains("alex@acme.co"), "{accs}");
+    let (out, err) = tool(
+        addr,
+        "update_account",
+        json!({
+            "accountId": acc_id,
+            "label": "Work HQ",
+            "signature": "<b>Alex</b><script>alert(1)</script><br>Acme",
+            "notify": false,
+            "badgeMode": "off"
+        }),
+    )
+    .await;
+    assert!(!err && out.contains("Queued for approval (#"), "{out}");
+    engine.approve_agent_action(queued_id(&out)).await.unwrap();
+    let updated = engine.accounts().unwrap().into_iter().find(|a| a.id == acc_id).unwrap();
+    assert_eq!(updated.label, "Work HQ");
+    assert_eq!(updated.signature, "<b>Alex</b><br>Acme");
+    assert!(!updated.notify);
+    assert_eq!(updated.badge_mode, "off");
+
+    // Standard folder cannot be renamed or deleted.
+    let inbox_id = engine.folders().unwrap().into_iter().find(|f| f.role.as_deref() == Some("inbox")).unwrap().id;
+    let (out, err) = tool(addr, "rename_folder", json!({ "folderId": inbox_id, "newName": "Renamed" })).await;
+    assert!(err && out.contains("Standard folders"), "{out}");
+    let (out, err) = tool(addr, "delete_folder", json!({ "folderId": inbox_id })).await;
+    assert!(err && out.contains("Standard folders"), "{out}");
+
+    // Saved searches: create & delete via approval queue.
+    let (out, err) = tool(
+        addr,
+        "save_saved_search",
+        json!({ "name": "Unread Stripe", "query": "from:stripe is:unread", "scope": { "kind": "unified", "role": "inbox" } }),
+    )
+    .await;
+    assert!(!err && out.contains("Queued for approval (#"), "{out}");
+    engine.approve_agent_action(queued_id(&out)).await.unwrap();
+    let (ss, err) = tool(addr, "list_saved_searches", json!({})).await;
+    assert!(!err && ss.contains("Unread Stripe") && ss.contains("from:stripe is:unread"), "{ss}");
+
+    drop(server);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn settings_auto_mode_runs_immediately_while_account_and_folder_deletes_still_require_approval() {
+    let (server, engine, dir) = start().await;
+    let addr = server.addr();
+
+    // Seed a second account with a custom folder so we can test reorder + delete_account + delete_folder.
+    let custom_acc_id = engine
+        .seed(
+            &mail_core::model::Account {
+                id: 0,
+                name: "Side".into(),
+                email: "side@acme.co".into(),
+                imap_host: "imap.acme.co".into(),
+                imap_port: 993,
+                smtp_host: "smtp.acme.co".into(),
+                smtp_port: 465,
+                ..Default::default()
+            },
+            &[("INBOX", Some("inbox"), vec![]), ("Projects", None, vec![])],
+        )
+        .unwrap();
+    let first_acc_id = engine.accounts().unwrap().into_iter().find(|a| a.id != custom_acc_id).unwrap().id;
+    let projects_folder_id = engine
+        .folders()
+        .unwrap()
+        .into_iter()
+        .find(|f| f.account_id == custom_acc_id && f.name == "Projects")
+        .unwrap()
+        .id;
+
+    engine.set_agent_settings_mode(mail_core::model::AgentSettingsMode::Auto).unwrap();
+
+    // Auto mode applies settings, shortcuts, account profile/signature, reorder, and saved searches immediately.
+    let (out, err) = tool(addr, "update_settings", json!({ "theme": "light", "threaded": false })).await;
+    assert!(!err && out.contains("Updated settings"), "{out}");
+    assert_eq!(engine.setting("theme").unwrap().as_deref(), Some("light"));
+    assert_eq!(engine.setting("threads").unwrap().as_deref(), Some("off"));
+
+    let (out, err) = tool(addr, "update_account", json!({ "accountId": custom_acc_id, "signatureText": "Best,\nSide" })).await;
+    assert!(!err && out.contains("Updated account"), "{out}");
+    let side = engine.accounts().unwrap().into_iter().find(|a| a.id == custom_acc_id).unwrap();
+    assert_eq!(side.signature, "Best,<br>Side");
+
+    let (out, err) = tool(addr, "reorder_accounts", json!({ "ids": [custom_acc_id, first_acc_id] })).await;
+    assert!(!err && out.contains("Reordered accounts"), "{out}");
+    assert_eq!(engine.accounts().unwrap()[0].id, custom_acc_id);
+
+    let (out, err) = tool(addr, "save_saved_search", json!({ "name": "VIP", "query": "from:maya" })).await;
+    assert!(!err && out.contains("Saved."), "{out}");
+    let ss_id = engine.saved_searches().unwrap()[0].id;
+    let (out, err) = tool(addr, "delete_saved_search", json!({ "id": ss_id })).await;
+    assert!(!err && out.contains("Deleted saved search"), "{out}");
+    assert!(engine.saved_searches().unwrap().is_empty());
+
+    // Even in Auto mode, deleting a folder ALWAYS queues for manual approval!
+    let (out, err) = tool(addr, "delete_folder", json!({ "folderId": projects_folder_id, "reason": "Cleanup" })).await;
+    assert!(!err && out.contains("Queued for approval (#"), "{out}");
+    engine.reject_agent_action(queued_id(&out)).unwrap();
+
+    // Even in Auto mode, deleting an account ALWAYS queues for manual approval!
+    let (out, err) = tool(addr, "delete_account", json!({ "accountId": custom_acc_id })).await;
+    assert!(!err && out.contains("Queued for approval (#"), "{out}");
+    assert_eq!(engine.accounts().unwrap().len(), 2);
+    // Approving deletes the account.
+    engine.approve_agent_action(queued_id(&out)).await.unwrap();
+    assert_eq!(engine.accounts().unwrap().len(), 1);
+    assert!(!engine.accounts().unwrap().iter().any(|a| a.id == custom_acc_id));
+
+    // Disabling an account hides it from list_accounts and blocks update_account.
+    engine.set_agent_account_allowed(first_acc_id, false).unwrap();
+    let (out, err) = tool(addr, "list_accounts", json!({})).await;
+    assert!(!err && out.contains("No shared mail accounts"), "{out}");
+    let (out, err) = tool(addr, "update_account", json!({ "accountId": first_acc_id, "label": "Blocked" })).await;
+    assert!(err && out.contains("not shared with agents"), "{out}");
+
+    drop(server);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn ai_tools_browse_models_switch_providers_and_handle_keys() {
+    let (server, engine, dir) = start().await;
+    let addr = server.addr();
+
+    // Off by default -> AI tools are hidden and refused.
+    let (out, err) = tool(addr, "list_ai_providers", json!({})).await;
+    assert!(err && out.contains("App & settings access is off"), "{out}");
+
+    // Enable Approval mode -> browse providers & models immediately; mutations queue.
+    engine.set_agent_settings_mode(mail_core::model::AgentSettingsMode::Approval).unwrap();
+    let (provs, err) = tool(addr, "list_ai_providers", json!({})).await;
+    assert!(!err && provs.contains("34 supported AI providers") && provs.contains("openrouter — OpenRouter") && provs.contains("anthropic — Anthropic"), "{provs}");
+
+    let (models, err) = tool(addr, "list_ai_models", json!({ "provider": "anthropic", "query": "claude", "tools": true, "limit": 5 })).await;
+    assert!(!err && models.contains("Anthropic (anthropic)") && models.contains("claude"), "{models}");
+
+    let (all_models, err) = tool(addr, "list_ai_models", json!({ "provider": "all", "query": "gemini", "limit": 5, "offset": 0 })).await;
+    assert!(!err && all_models.contains("all providers") && all_models.contains("More: use offset 5."), "{all_models}");
+    let (google_models, err) = tool(addr, "list_ai_models", json!({ "provider": "google", "query": "gemini", "limit": 5 })).await;
+    assert!(!err && google_models.contains("Google Gemini (google)") && google_models.contains("gemini"), "{google_models}");
+
+    // Unknown model/provider is rejected up front before queueing.
+    let (bad, err) = tool(addr, "update_ai_settings", json!({ "provider": "anthropic", "searchModel": "nonexistent-model-xyz" })).await;
+    assert!(err && bad.contains("Unknown model"), "{bad}");
+
+    // Switching provider in Approval mode queues and auto-picks default models for the new provider.
+    let (out, err) = tool(addr, "update_ai_settings", json!({ "provider": "anthropic" })).await;
+    assert!(!err && out.contains("Queued for approval (#"), "{out}");
+    assert_eq!(engine.setting("ai_provider").unwrap(), None);
+    engine.approve_agent_action(queued_id(&out)).await.unwrap();
+    assert_eq!(engine.setting("ai_provider").unwrap().as_deref(), Some("anthropic"));
+    let saved_search: mail_core::ai_catalog::AiModelInfo =
+        serde_json::from_str(&engine.setting("ai_search_model").unwrap().unwrap()).unwrap();
+    assert_eq!(saved_search.provider, "anthropic");
+    assert!(saved_search.tools);
+
+    // Queuing a key removal in Approval mode succeeds without touching Keychain until approved.
+    let (out, err) = tool(addr, "set_ai_api_key", json!({ "provider": "anthropic", "key": "" })).await;
+    assert!(!err && out.contains("Queued for approval (#") && out.contains("Remove Anthropic API key"), "{out}");
+    engine.reject_agent_action(queued_id(&out)).unwrap();
+
+    // Auto mode -> provider & explicit model selection apply right away.
+    engine.set_agent_settings_mode(mail_core::model::AgentSettingsMode::Auto).unwrap();
+    let openai_model = mail_core::ai_catalog::default_model("openai", "write").unwrap().id.clone();
+    let openai_search = mail_core::ai_catalog::default_model("openai", "search").unwrap().id.clone();
+    let (out, err) = tool(
+        addr,
+        "update_ai_settings",
+        json!({
+            "provider": "openai",
+            "searchModel": openai_search,
+            "writeModel": openai_model,
+            "privateOnly": false
+        }),
+    )
+    .await;
+    assert!(!err && out.contains("Updated AI settings"), "{out}");
+    assert_eq!(engine.setting("ai_provider").unwrap().as_deref(), Some("openai"));
+    assert_eq!(engine.setting("ai_private").unwrap().as_deref(), Some("0"));
+    let (cur, err) = tool(addr, "get_ai_settings", json!({})).await;
+    assert!(
+        !err && cur.contains("Active provider: openai (OpenAI)") && cur.contains(&openai_search) && cur.contains(&openai_model) && cur.contains("privateOnly (no storage/training): off"),
+        "{cur}"
+    );
 
     drop(server);
     std::fs::remove_dir_all(dir).ok();

@@ -387,9 +387,11 @@ pub fn run() {
                             let _ = handle.emit("mail-event", ev);
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            // Catch up folders, list, thread, badge, and outbox after dropped events.
+                            // Catch up folders, list, thread, badge, outbox, accounts, and saved searches after dropped events.
                             let _ = handle.emit("mail-event", mail_core::model::Event::Changed { account_id: 0, folder_id: None });
                             let _ = handle.emit("mail-event", mail_core::model::Event::Outbox);
+                            let _ = handle.emit("mail-event", mail_core::model::Event::AccountsChanged);
+                            let _ = handle.emit("mail-event", mail_core::model::Event::SavedSearchesChanged);
                         }
                         Err(_) => break,
                     }
@@ -457,6 +459,7 @@ pub fn run() {
             commands::sync_now,
             commands::sync_view,
             commands::sync_account,
+            commands::settings,
             commands::set_setting,
             commands::open_attachment,
             commands::save_attachment,
@@ -478,6 +481,7 @@ pub fn run() {
             agents::set_agent_access,
             agents::reset_agent_token,
             agents::set_agent_mode,
+            agents::set_agent_settings_mode,
             agents::set_agent_account_mode,
             agents::set_agent_account_allowed,
             agents::set_agent_folder_allowed,

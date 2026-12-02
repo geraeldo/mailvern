@@ -301,6 +301,7 @@ export function installMock() {
       token: enabled ? settings.mcp_token : null,
       error: null,
       mode: (settings.mcp_mode as "approval" | "auto") ?? "approval",
+      settingsMode: (settings.mcp_settings_mode as "off" | "approval" | "auto") ?? "off",
       accountModes: { ...agentAccountModes },
       disabledAccounts: [...agentDisabledAccounts],
       folderOverrides: { ...agentFolderOverrides },
@@ -555,6 +556,13 @@ export function installMock() {
           settings: settingMap,
         };
       }
+      case "settings": {
+        const settingMap: Record<string, string> = {};
+        for (const k of (args.keys as string[]) ?? []) {
+          if (settings[k] !== undefined) settingMap[k] = settings[k];
+        }
+        return settingMap;
+      }
       case "set_setting": settings[args.key] = args.value; return null;
       case "save_account": {
         const i = accounts.findIndex((a) => a.id === args.account.id);
@@ -615,6 +623,9 @@ export function installMock() {
       }
       case "set_agent_mode":
         settings.mcp_mode = args.mode;
+        return agentStatus();
+      case "set_agent_settings_mode":
+        settings.mcp_settings_mode = args.mode;
         return agentStatus();
       case "set_agent_account_mode":
         if (args.mode) agentAccountModes[args.accountId] = args.mode;

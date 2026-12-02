@@ -54,7 +54,7 @@ mod rule_runner;
 #[path = "agent_actions.rs"]
 mod agent_actions;
 
-pub use agent_actions::AGENT_MODE_KEY;
+pub use agent_actions::{AGENT_MODE_KEY, AGENT_SETTINGS_MODE_KEY};
 
 /// Bounded byte-capped LRU cache for inline `cid:` image parts served over `mailvern-cid://`.
 const CID_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -336,25 +336,29 @@ impl Engine {
             self.workers.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             self.start_account(saved.clone());
         }
+        let _ = self.events.send(Event::AccountsChanged);
         Ok(saved)
     }
 
     pub fn reorder_accounts(&self, ids: &[i64]) -> Result<()> {
-        self.db.reorder_accounts(ids)
+        self.db.reorder_accounts(ids)?;
+        let _ = self.events.send(Event::AccountsChanged);
+        Ok(())
     }
 
     /// Updates an account's desktop notification toggle and Dock badge override immediately
     /// (without re-testing IMAP/SMTP credentials).
     pub fn set_account_alerts(&self, account_id: i64, notify: bool, badge_mode: &str) -> Result<()> {
-        let mode = match badge_mode.trim() {
-            "" | "new" | "all" | "off" => badge_mode.trim(),
-            other => return Err(anyhow!("Unknown badge mode {other:?}")),
-        };
-        self.db.set_account_alerts(account_id, notify, mode)
+        let mode = crate::settings::validate_account_badge_mode(badge_mode)?;
+        self.db.set_account_alerts(account_id, notify, mode)?;
+        let _ = self.events.send(Event::AccountsChanged);
+        Ok(())
     }
 
     pub fn reorder_folders(&self, account_id: i64, ids: &[i64]) -> Result<()> {
-        self.db.reorder_folders(account_id, ids)
+        self.db.reorder_folders(account_id, ids)?;
+        let _ = self.events.send(Event::Changed { account_id, folder_id: None });
+        Ok(())
     }
 
     pub async fn create_folder(&self, account_id: i64, name: &str, parent_id: Option<i64>) -> Result<Folder> {
@@ -441,6 +445,7 @@ impl Engine {
         self.cid_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.db.delete_account(id)?;
         secrets::delete(&acc.email);
+        let _ = self.events.send(Event::AccountsChanged);
         Ok(())
     }
 
@@ -557,15 +562,20 @@ impl Engine {
             Some(expr) => self.db.count_search_expr_unread(&expr, &saved.scope, parsed.has_in_scope).unwrap_or(0),
             None => 0,
         };
+        let _ = self.events.send(Event::SavedSearchesChanged);
         Ok(saved)
     }
 
     pub fn delete_saved_search(&self, id: i64) -> Result<()> {
-        self.db.delete_saved_search(id)
+        self.db.delete_saved_search(id)?;
+        let _ = self.events.send(Event::SavedSearchesChanged);
+        Ok(())
     }
 
     pub fn reorder_saved_searches(&self, ids: &[i64]) -> Result<()> {
-        self.db.reorder_saved_searches(ids)
+        self.db.reorder_saved_searches(ids)?;
+        let _ = self.events.send(Event::SavedSearchesChanged);
+        Ok(())
     }
 
     /// Asks the servers behind a scope, which also finds mail never downloaded and words in
@@ -1354,18 +1364,116 @@ impl Engine {
         self.send_cmd(account_id, Cmd::DeleteDraft { message_id: message_id.to_string() })
     }
 
-    // ---------- settings ----------
+    // ---------- settings & AI keys ----------
+
+    fn should_broadcast_setting(key: &str) -> bool {
+        !matches!(key, BADGE_SEEN | "mcp_enabled" | "mcp_token")
+            && key != AGENT_MODE_KEY
+            && key != AGENT_SETTINGS_MODE_KEY
+    }
 
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
         self.db.setting(key)
     }
 
+    pub fn settings_many(&self, keys: &[&str]) -> Result<HashMap<String, String>> {
+        self.db.settings_many(keys)
+    }
+
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        self.db.set_setting(key, value)
+        self.db.set_setting(key, value)?;
+        if Self::should_broadcast_setting(key) {
+            let _ = self.events.send(Event::SettingsChanged { keys: vec![key.to_string()] });
+        }
+        Ok(())
+    }
+
+    /// Saves multiple non-restricted settings at once and emits a single `SettingsChanged` event.
+    pub fn set_settings_batch(&self, changes: &std::collections::BTreeMap<String, String>) -> Result<()> {
+        let mut broadcast = Vec::new();
+        for (k, v) in changes {
+            if !Self::should_broadcast_setting(k) {
+                return Err(anyhow!("Setting {k:?} cannot be modified in a settings batch"));
+            }
+            self.db.set_setting(k, v)?;
+            broadcast.push(k.clone());
+        }
+        if !broadcast.is_empty() {
+            let _ = self.events.send(Event::SettingsChanged { keys: broadcast });
+        }
+        Ok(())
+    }
+
+    /// Saves a batch of AI settings (`ai_provider`, `ai_search_model`, `ai_write_model`, `ai_private`),
+    /// syncing `ai_configured` when the active provider changes and broadcasting one `SettingsChanged`.
+    pub fn apply_ai_settings_batch(&self, changes: &std::collections::BTreeMap<String, String>) -> Result<()> {
+        const ALLOWED: &[&str] = &["ai_provider", "ai_search_model", "ai_write_model", "ai_private"];
+        let mut broadcast = Vec::new();
+        for (k, v) in changes {
+            if !ALLOWED.contains(&k.as_str()) {
+                return Err(anyhow!("Setting {k:?} is not an AI setting"));
+            }
+            self.db.set_setting(k, v)?;
+            broadcast.push(k.clone());
+        }
+        if let Some(next_provider) = changes.get("ai_provider") {
+            let has_key = self.has_ai_key(Some(next_provider)).unwrap_or(false);
+            self.db.set_setting(crate::settings::AI_CONFIGURED_KEY, if has_key { "1" } else { "0" })?;
+            broadcast.push(crate::settings::AI_CONFIGURED_KEY.into());
+        }
+        if !broadcast.is_empty() {
+            let _ = self.events.send(Event::SettingsChanged { keys: broadcast });
+        }
+        Ok(())
     }
 
     pub fn delete_setting(&self, key: &str) -> Result<()> {
-        self.db.delete_setting(key)
+        self.db.delete_setting(key)?;
+        if Self::should_broadcast_setting(key) {
+            let _ = self.events.send(Event::SettingsChanged { keys: vec![key.to_string()] });
+        }
+        Ok(())
+    }
+
+    /// Reads an AI provider's API key from Keychain (used by the desktop app; never exposed to MCP).
+    pub fn ai_key(&self, provider: Option<&str>) -> Result<Option<String>> {
+        let name = crate::settings::ai_keychain_name(provider)?;
+        let key = secrets::get(&name).ok().filter(|k| !k.is_empty());
+        let active = self.db.setting("ai_provider")?.unwrap_or_else(|| "openrouter".into());
+        let target = provider.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("openrouter");
+        if target == active {
+            let _ = self.db.set_setting(crate::settings::AI_CONFIGURED_KEY, if key.is_some() { "1" } else { "0" });
+        }
+        Ok(key)
+    }
+
+    /// Returns whether an AI provider has a non-empty API key stored in Keychain (safe for MCP).
+    pub fn has_ai_key(&self, provider: Option<&str>) -> Result<bool> {
+        let name = crate::settings::ai_keychain_name(provider)?;
+        Ok(secrets::get(&name).ok().is_some_and(|k| !k.is_empty()))
+    }
+
+    /// Stores or clears (`key` empty) an AI provider's API key in Keychain and notifies the UI.
+    pub fn set_ai_key(&self, key: &str, provider: Option<&str>) -> Result<()> {
+        let name = crate::settings::ai_keychain_name(provider)?;
+        let key = key.trim();
+        let active = self.db.setting("ai_provider")?.unwrap_or_else(|| "openrouter".into());
+        let target = provider.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("openrouter");
+        if key.is_empty() {
+            secrets::delete(&name);
+            if target == active {
+                let _ = self.db.set_setting(crate::settings::AI_CONFIGURED_KEY, "0");
+            }
+        } else {
+            secrets::set(&name, key)?;
+            if target == active {
+                let _ = self.db.set_setting(crate::settings::AI_CONFIGURED_KEY, "1");
+            }
+        }
+        let _ = self.events.send(Event::SettingsChanged {
+            keys: vec!["ai_key".into(), crate::settings::AI_CONFIGURED_KEY.into()],
+        });
+        Ok(())
     }
 
     /// Runs lightweight SQLite space reclamation, planner optimization, WAL checkpoint,

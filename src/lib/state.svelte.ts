@@ -338,6 +338,49 @@ export function bootstrapApp(): Promise<void> {
   return bootPromise;
 }
 
+/** Re-hydrates live UI settings after backend/MCP changes. */
+export async function syncSettings(keys: string[] = []) {
+  try {
+    const data = await api.settings(STARTUP_SETTING_KEYS);
+    const all = keys.length === 0;
+    const has = (k: string) => all || keys.includes(k);
+    const prevThreaded = ui.threaded;
+    const prevAutoTrust = ui.autoTrustSent;
+    if (
+      all ||
+      keys.some((k) =>
+        ["undo_send", "threads", "sender_icons", "side_width", "list_width", "sidebar_collapsed", "remote_images", "auto_trust_sent"].includes(k),
+      )
+    ) {
+      applyPrefs(data);
+    }
+    if (has("theme")) hydrateTheme(data, true);
+    if (has("badge_mode")) {
+      hydrateBadgeMode(data);
+      refreshBadge();
+    }
+    if (has("shortcuts")) hydrateShortcuts(data);
+    if (all || keys.some((k) => k === "ai_key" || k.startsWith("ai_"))) {
+      hydrateAi(data, { keyChanged: all || has("ai_key") || has("ai_provider") || has("ai_configured") });
+    }
+    if (has("trusted_senders")) {
+      try {
+        ui.trustedSenders = JSON.parse(data["trusted_senders"] || "[]");
+      } catch {
+        ui.trustedSenders = [];
+      }
+    }
+    if (ui.autoTrustSent && !prevAutoTrust && ui.sentRecipients.size === 0) {
+      loadSentRecipients();
+    }
+    if (ui.threaded !== prevThreaded && ui.view.kind !== "outbox") {
+      setView(ui.view);
+    }
+  } catch {
+    // Keep current UI state if refresh fails transiently.
+  }
+}
+
 export function setPaneWidths(side: number, list: number) {
   ui.sideWidth = Math.round(Math.max(170, Math.min(320, side)));
   ui.listWidth = Math.round(Math.max(260, Math.min(480, list)));

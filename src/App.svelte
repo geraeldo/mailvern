@@ -13,7 +13,7 @@
   import { refreshBadge } from "./lib/badge.svelte";
   import { pruneBackgroundCaches } from "./lib/mail-cache.svelte";
   import {
-    ui, bootstrapApp, loadFolders, loadList, loadSentRecipients, loadOutbox, refreshThread, move, compose,
+    ui, bootstrapApp, loadAccounts, loadFolders, loadList, loadSavedSearches, loadSentRecipients, loadOutbox, syncSettings, refreshThread, move, compose,
     archiveSelected, trashSelected, toggleJunk, toggleSeen, toggleFlag, accountById, openSettings, openAccountSettings,
     moveSelected, snoozeSelected, unsnoozeSelected, selectAll, extendSelection, clearSelection, snoozeRows, moveRows,
     selectedRows, roleOf, toast, undoToast, runToastAction, copyThread, openMessage, commitPending, setPaneWidths, toggleSidebar, submitFolderPrompt,
@@ -192,6 +192,15 @@
       } else if (e.kind === "sendFailed") {
         toast(`Couldn't send “${e.subject || "(no subject)"}”. It will retry from Scheduled.`, { ms: 6000 });
         if (notify) sendNotification({ title: "Message not sent", body: `${e.subject || "(no subject)"}: ${e.message}` });
+      } else if (e.kind === "settingsChanged") {
+        syncSettings(e.keys);
+      } else if (e.kind === "accountsChanged") {
+        loadAccounts().then(() => {
+          loadFolders();
+          refreshBadge();
+        });
+      } else if (e.kind === "savedSearchesChanged") {
+        loadSavedSearches();
       }
     });
     // Bringing the window forward counts as looking at your mail: clear "new" from the badge.

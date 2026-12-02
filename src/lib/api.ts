@@ -205,6 +205,7 @@ export type OutboxItem = { id: number; accountId: number; message: Outgoing; sen
 export type Cancelled = { message: Outgoing; attachments: FileInfo[] };
 
 export type AgentMode = "approval" | "auto";
+export type AgentSettingsMode = "off" | "approval" | "auto";
 
 /** Whether coding agents on this Mac may connect (the MCP server), how, and with what permissions. */
 export type AgentAccess = {
@@ -214,6 +215,7 @@ export type AgentAccess = {
   token: string | null;
   error: string | null;
   mode: AgentMode;
+  settingsMode: AgentSettingsMode;
   accountModes: Record<number, AgentMode>;
   disabledAccounts: number[];
   folderOverrides: Record<number, boolean>;
@@ -331,6 +333,9 @@ export type MailEvent =
   | { kind: "rulePaused"; ruleId: number; name: string; reason: string }
   | { kind: "agentActionsChanged"; pending: number }
   | { kind: "agentSent"; outboxId: number; accountId: number; subject: string; to: string[] }
+  | { kind: "settingsChanged"; keys: string[] }
+  | { kind: "accountsChanged" }
+  | { kind: "savedSearchesChanged" }
   | { kind: "networkOnline" };
 
 export const api = {
@@ -398,6 +403,7 @@ export const api = {
   syncNow: () => invoke<void>("sync_now"),
   syncView: (view: MailView) => invoke<void>("sync_view", { view }),
   syncAccount: (accountId: number) => invoke<void>("sync_account", { accountId }),
+  settings: (keys: string[]) => invoke<Record<string, string>>("settings", { keys }),
   setSetting: (key: string, value: string) => invoke<void>("set_setting", { key, value }),
   openAttachment: (id: number, index: number) => invoke<void>("open_attachment", { id, index }),
   saveAttachment: (id: number, index: number) => invoke<string>("save_attachment", { id, index }),
@@ -420,6 +426,7 @@ export const api = {
   setAgentAccess: (enabled: boolean) => invoke<AgentAccess>("set_agent_access", { enabled }),
   resetAgentToken: () => invoke<AgentAccess>("reset_agent_token"),
   setAgentMode: (mode: AgentMode) => invoke<AgentAccess>("set_agent_mode", { mode }),
+  setAgentSettingsMode: (mode: AgentSettingsMode) => invoke<AgentAccess>("set_agent_settings_mode", { mode }),
   setAgentAccountMode: (accountId: number, mode: AgentMode | null) => invoke<AgentAccess>("set_agent_account_mode", { accountId, mode }),
   setAgentAccountAllowed: (accountId: number, allowed: boolean) => invoke<AgentAccess>("set_agent_account_allowed", { accountId, allowed }),
   setAgentFolderAllowed: (folderId: number, allowed: boolean | null) => invoke<AgentAccess>("set_agent_folder_allowed", { folderId, allowed }),

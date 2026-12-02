@@ -26,44 +26,15 @@ pub(crate) fn err(e: anyhow::Error) -> String {
     format!("{e:#}")
 }
 
-/// The legacy OpenRouter Keychain entry name (kept for backwards compatibility).
-const OPENROUTER_KEY: &str = "openrouter-api-key";
-/// Non-secret flag in SQLite settings so startup avoids a Keychain IPC lookup.
-const AI_CONFIGURED: &str = "ai_configured";
-
-fn ai_keychain_name(provider: Option<&str>) -> R<String> {
-    let p = provider.unwrap_or("openrouter").trim();
-    if p.is_empty() || p == "openrouter" {
-        return Ok(OPENROUTER_KEY.to_string());
-    }
-    if p.len() > 64 || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-        return Err("Invalid AI provider id".into());
-    }
-    Ok(format!("ai-api-key-{p}"))
-}
-
 #[tauri::command(async)]
 pub fn ai_key(engine: E, provider: Option<String>) -> R<Option<String>> {
-    let name = ai_keychain_name(provider.as_deref())?;
-    let key = mail_core::secrets::get(&name).ok().filter(|k| !k.is_empty());
-    let _ = engine.set_setting(AI_CONFIGURED, if key.is_some() { "1" } else { "0" });
-    Ok(key)
+    engine.ai_key(provider.as_deref()).map_err(err)
 }
 
 /// Stores the key for a provider, or removes it when `key` is empty.
 #[tauri::command(async)]
 pub fn set_ai_key(engine: E, key: String, provider: Option<String>) -> R<()> {
-    let name = ai_keychain_name(provider.as_deref())?;
-    let key = key.trim();
-    if key.is_empty() {
-        mail_core::secrets::delete(&name);
-        let _ = engine.set_setting(AI_CONFIGURED, "0");
-        Ok(())
-    } else {
-        mail_core::secrets::set(&name, key).map_err(err)?;
-        let _ = engine.set_setting(AI_CONFIGURED, "1");
-        Ok(())
-    }
+    engine.set_ai_key(&key, provider.as_deref()).map_err(err)
 }
 
 /// Initial inbox page size precomputed during parallel preboot (covers ~4 viewports).
@@ -178,7 +149,13 @@ pub fn mark_badge_seen(engine: E) -> R<()> {
 
 
 fn is_restricted_setting(key: &str) -> bool {
-    matches!(key, agents::ENABLED | agents::MODE | agents::LEGACY_TOKEN)
+    matches!(key, agents::ENABLED | agents::MODE | agents::SETTINGS_MODE | agents::LEGACY_TOKEN)
+}
+
+#[tauri::command(async)]
+pub fn settings(engine: E, keys: Vec<String>) -> R<std::collections::HashMap<String, String>> {
+    let allowed: Vec<&str> = keys.iter().map(String::as_str).filter(|k| !is_restricted_setting(k)).collect();
+    engine.settings_many(&allowed).map_err(err)
 }
 
 #[tauri::command(async)]

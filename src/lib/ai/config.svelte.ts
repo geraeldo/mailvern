@@ -86,8 +86,13 @@ function parse(json: string | null): ModelInfo | null {
   }
 }
 
-export function hydrateAi(settings: Record<string, string>) {
-  ai.provider = getProvider(settings[KEYS.provider]).id;
+export function hydrateAi(settings: Record<string, string>, opts: { keyChanged?: boolean } = {}) {
+  const nextProvider = getProvider(settings[KEYS.provider]).id;
+  if (opts.keyChanged || nextProvider !== ai.provider) {
+    cachedKey = null;
+    cachedProvider = null;
+  }
+  ai.provider = nextProvider;
   ai.search = parse(settings[KEYS.search] ?? null);
   ai.write = parse(settings[KEYS.write] ?? null);
   ai.privateOnly = (settings[KEYS.private] ?? null) !== "0";

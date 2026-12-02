@@ -631,6 +631,13 @@ pub enum Event {
     /// An agent queued an outgoing message in automatic mode.
     #[serde(rename_all = "camelCase")]
     AgentSent { outbox_id: i64, account_id: i64, subject: String, to: Vec<String> },
+    /// One or more app or AI settings changed (e.g. via MCP or an approved agent action).
+    #[serde(rename_all = "camelCase")]
+    SettingsChanged { keys: Vec<String> },
+    /// Accounts were added, updated, deleted, reordered, or had alert settings changed.
+    AccountsChanged,
+    /// Saved searches were added, updated, deleted, or reordered.
+    SavedSearchesChanged,
     /// The OS reported a network route came back online or finished switching interfaces.
     NetworkOnline,
 }
@@ -664,11 +671,53 @@ impl AgentMode {
     }
 }
 
+/// How Mailvern handles MCP access to app, account, shortcut, folder, and AI settings.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentSettingsMode {
+    /// Agents cannot read or modify app, account, shortcut, or AI settings.
+    #[default]
+    Off,
+    /// Agents can read settings (secrets redacted) and queue changes for approval.
+    Approval,
+    /// Agents can change settings, accounts, and AI config right away (deleting accounts/folders still requires approval).
+    Auto,
+}
+
+impl AgentSettingsMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AgentSettingsMode::Off => "off",
+            AgentSettingsMode::Approval => "approval",
+            AgentSettingsMode::Auto => "auto",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "approval" => AgentSettingsMode::Approval,
+            "auto" => AgentSettingsMode::Auto,
+            _ => AgentSettingsMode::Off,
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, AgentSettingsMode::Off)
+    }
+
+    pub fn is_auto(self) -> bool {
+        matches!(self, AgentSettingsMode::Auto)
+    }
+}
+
 /// Global default plus per-account MCP permission overrides and account/folder allowlists.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentPermissions {
     pub default_mode: AgentMode,
+    /// Access level for app, account, shortcut, folder, and AI settings.
+    #[serde(default)]
+    pub settings_mode: AgentSettingsMode,
     pub account_modes: std::collections::HashMap<i64, AgentMode>,
     /// Account ids explicitly hidden from MCP agents.
     #[serde(default)]
@@ -771,6 +820,62 @@ pub enum AgentActionSpec {
     /// Recorded in Auto mode for the activity log (never queued as pending).
     #[serde(rename_all = "camelCase")]
     SendMail { to: Vec<String>, subject: String, send_at: Option<i64> },
+    /// Updates validated app/notification/privacy preferences in SQLite settings.
+    #[serde(rename_all = "camelCase")]
+    UpdateSettings { changes: std::collections::BTreeMap<String, String> },
+    /// Replaces keyboard shortcut bindings JSON.
+    #[serde(rename_all = "camelCase")]
+    UpdateShortcuts { bindings_json: String },
+    /// Adds a new mail account; its password is staged in Keychain under `password_token` when queued.
+    #[serde(rename_all = "camelCase")]
+    AddAccount {
+        account: Account,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password_token: Option<String>,
+    },
+    /// Updates an existing account; any new password is staged in Keychain under `password_token`.
+    #[serde(rename_all = "camelCase")]
+    UpdateAccount {
+        account: Account,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password_token: Option<String>,
+    },
+    /// Permanently removes an account from Mailvern (always requires manual approval).
+    #[serde(rename_all = "camelCase")]
+    DeleteAccount { id: i64 },
+    /// Reorders accounts in the sidebar.
+    #[serde(rename_all = "camelCase")]
+    ReorderAccounts { ids: Vec<i64> },
+    /// Creates a new custom IMAP folder.
+    #[serde(rename_all = "camelCase")]
+    CreateFolder { account_id: i64, name: String, parent_id: Option<i64> },
+    /// Renames a custom IMAP folder.
+    #[serde(rename_all = "camelCase")]
+    RenameFolder { folder_id: i64, new_name: String },
+    /// Deletes a custom IMAP folder (always requires manual approval).
+    #[serde(rename_all = "camelCase")]
+    DeleteFolder { folder_id: i64 },
+    /// Reorders folders in an account's sidebar.
+    #[serde(rename_all = "camelCase")]
+    ReorderFolders { account_id: i64, ids: Vec<i64> },
+    /// Creates (`id == 0`) or updates (`id > 0`) a saved search.
+    #[serde(rename_all = "camelCase")]
+    SaveSavedSearch { id: i64, name: String, query: String, scope: SearchScope },
+    /// Deletes a saved search.
+    #[serde(rename_all = "camelCase")]
+    DeleteSavedSearch { id: i64 },
+    /// Updates AI provider, search/write models, and/or OpenRouter privacy preference.
+    #[serde(rename_all = "camelCase")]
+    UpdateAiSettings { changes: std::collections::BTreeMap<String, String> },
+    /// Stores or clears an AI provider's API key in macOS Keychain (`key_token` stages the secret when queued).
+    #[serde(rename_all = "camelCase")]
+    SetAiKey {
+        provider: String,
+        #[serde(default)]
+        clear: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_token: Option<String>,
+    },
 }
 
 impl AgentActionSpec {
@@ -793,6 +898,30 @@ impl AgentActionSpec {
             AgentActionSpec::DeleteRule { .. } => "deleteRule",
             AgentActionSpec::AllowFolders { .. } => "allowFolders",
             AgentActionSpec::SendMail { .. } => "sendMail",
+            AgentActionSpec::UpdateSettings { .. } => "updateSettings",
+            AgentActionSpec::UpdateShortcuts { .. } => "updateShortcuts",
+            AgentActionSpec::AddAccount { .. } => "addAccount",
+            AgentActionSpec::UpdateAccount { .. } => "updateAccount",
+            AgentActionSpec::DeleteAccount { .. } => "deleteAccount",
+            AgentActionSpec::ReorderAccounts { .. } => "reorderAccounts",
+            AgentActionSpec::CreateFolder { .. } => "createFolder",
+            AgentActionSpec::RenameFolder { .. } => "renameFolder",
+            AgentActionSpec::DeleteFolder { .. } => "deleteFolder",
+            AgentActionSpec::ReorderFolders { .. } => "reorderFolders",
+            AgentActionSpec::SaveSavedSearch { .. } => "saveSavedSearch",
+            AgentActionSpec::DeleteSavedSearch { .. } => "deleteSavedSearch",
+            AgentActionSpec::UpdateAiSettings { .. } => "updateAiSettings",
+            AgentActionSpec::SetAiKey { .. } => "setAiKey",
+        }
+    }
+
+    /// Keychain staging token for any secret associated with a pending action (never stored in SQLite).
+    pub fn staged_secret_token(&self) -> Option<&str> {
+        match self {
+            AgentActionSpec::AddAccount { password_token, .. }
+            | AgentActionSpec::UpdateAccount { password_token, .. } => password_token.as_deref(),
+            AgentActionSpec::SetAiKey { key_token, .. } => key_token.as_deref(),
+            _ => None,
         }
     }
 }

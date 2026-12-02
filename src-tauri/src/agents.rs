@@ -1,7 +1,7 @@
 //! Access for coding agents on this Mac (Claude Code, Codex, Opencode): runs the MCP server from
 //! `crates/mail-mcp` while the setting is on. Off by default.
 
-use mail_core::model::{AgentAction, AgentMode, BatchOutcome};
+use mail_core::model::{AgentAction, AgentMode, AgentSettingsMode, BatchOutcome};
 use mail_core::Engine;
 use mail_mcp::{Server, DEFAULT_PORT};
 use std::collections::HashMap;
@@ -12,6 +12,8 @@ use tauri::State;
 pub(crate) const ENABLED: &str = "mcp_enabled";
 /// Settings key: global default MCP permission mode ("approval" | "auto").
 pub(crate) const MODE: &str = mail_core::AGENT_MODE_KEY;
+/// Settings key: MCP permission mode for app, account, shortcut, folder, and AI settings ("off" | "approval" | "auto").
+pub(crate) const SETTINGS_MODE: &str = mail_core::AGENT_SETTINGS_MODE_KEY;
 /// Legacy SQLite setting key for the token, migrated into macOS Keychain on first read.
 pub(crate) const LEGACY_TOKEN: &str = "mcp_token";
 /// macOS Keychain account name for the MCP bearer token.
@@ -33,6 +35,7 @@ pub struct AgentAccess {
     token: Option<String>,
     error: Option<String>,
     mode: AgentMode,
+    settings_mode: AgentSettingsMode,
     account_modes: HashMap<i64, AgentMode>,
     disabled_accounts: Vec<i64>,
     folder_overrides: HashMap<i64, bool>,
@@ -102,6 +105,7 @@ impl Agents {
             token,
             error: st.1.clone(),
             mode: perms.default_mode,
+            settings_mode: perms.settings_mode,
             account_modes: perms.account_modes,
             disabled_accounts: perms.disabled_accounts,
             folder_overrides: perms.folder_overrides,
@@ -119,6 +123,7 @@ impl Agents {
             token: if enabled { load_token(engine) } else { None },
             error: st.1.clone(),
             mode: perms.default_mode,
+            settings_mode: perms.settings_mode,
             account_modes: perms.account_modes,
             disabled_accounts: perms.disabled_accounts,
             folder_overrides: perms.folder_overrides,
@@ -154,6 +159,16 @@ pub async fn reset_agent_token(engine: State<'_, Arc<Engine>>, agents: State<'_,
 #[tauri::command]
 pub async fn set_agent_mode(engine: State<'_, Arc<Engine>>, agents: State<'_, Agents>, mode: AgentMode) -> R {
     engine.set_agent_default_mode(mode).map_err(|e| format!("{e:#}"))?;
+    Ok(agents.status(&engine).await)
+}
+
+#[tauri::command]
+pub async fn set_agent_settings_mode(
+    engine: State<'_, Arc<Engine>>,
+    agents: State<'_, Agents>,
+    mode: AgentSettingsMode,
+) -> R {
+    engine.set_agent_settings_mode(mode).map_err(|e| format!("{e:#}"))?;
     Ok(agents.status(&engine).await)
 }
 
@@ -200,9 +215,9 @@ pub fn pending_agent_actions_count(engine: State<'_, Arc<Engine>>) -> Result<usi
     engine.pending_agent_actions_count().map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command(async)]
-pub fn approve_agent_action(engine: State<'_, Arc<Engine>>, id: i64) -> Result<AgentAction, String> {
-    engine.approve_agent_action(id).map_err(|e| format!("{e:#}"))
+#[tauri::command]
+pub async fn approve_agent_action(engine: State<'_, Arc<Engine>>, id: i64) -> Result<AgentAction, String> {
+    engine.approve_agent_action(id).await.map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command(async)]
@@ -210,9 +225,9 @@ pub fn reject_agent_action(engine: State<'_, Arc<Engine>>, id: i64) -> Result<()
     engine.reject_agent_action(id).map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command(async)]
-pub fn approve_all_agent_actions(engine: State<'_, Arc<Engine>>) -> Result<BatchOutcome, String> {
-    engine.approve_all_agent_actions().map_err(|e| format!("{e:#}"))
+#[tauri::command]
+pub async fn approve_all_agent_actions(engine: State<'_, Arc<Engine>>) -> Result<BatchOutcome, String> {
+    engine.approve_all_agent_actions().await.map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command(async)]

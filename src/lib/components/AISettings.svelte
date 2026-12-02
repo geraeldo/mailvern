@@ -45,6 +45,13 @@
     refreshOpenRouterStatus();
   });
 
+  // Clear stale OpenRouter key status if provider/key changes externally (e.g. via MCP).
+  $effect(() => {
+    if (!ai.hasKey || ai.provider !== "openrouter") {
+      status = null;
+    }
+  });
+
   async function changeProvider(next: ProviderId) {
     keyInput = "";
     editing = false;

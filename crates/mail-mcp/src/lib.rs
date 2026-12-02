@@ -10,9 +10,11 @@
 //! mode (`Ask before acting` vs `Run automatically`): see `actions` and `rules`.
 
 mod actions;
+mod ai;
 mod draft;
 mod fmt;
 mod rules;
+mod settings;
 mod tools;
 
 use anyhow::{Context, Result};
@@ -54,6 +56,10 @@ fn allow_send(ctx: &Ctx) -> bool {
     perms.any_auto(&ids)
 }
 
+fn allow_settings(ctx: &Ctx) -> bool {
+    ctx.engine.agent_permissions().unwrap_or_default().settings_mode.is_enabled()
+}
+
 fn instructions(ctx: &Ctx) -> String {
     let perms = ctx.engine.agent_permissions().unwrap_or_default();
     let ids: Vec<i64> = ctx.engine.accounts().unwrap_or_default().into_iter().map(|a| a.id).collect();
@@ -64,7 +70,16 @@ fn instructions(ctx: &Ctx) -> String {
     } else {
         "Mailvern is in 'ask before acting' mode: reading mail and saving/editing drafts run right away, mail and rule changes queue for the user's approval in Mailvern › Settings › Agent access (tell the user when something is queued), and sending mail is disabled (save a draft instead)."
     };
-    format!("{BASE_INSTRUCTIONS} {mode_note}")
+    let settings_note = match perms.settings_mode {
+        mail_core::model::AgentSettingsMode::Off => "",
+        mail_core::model::AgentSettingsMode::Approval => {
+            " App & settings access is in 'ask before changing' mode: you can read preferences, shortcuts, account settings (no passwords), saved searches, and AI providers/models/settings (no API keys), and propose changes that queue for the user's approval."
+        }
+        mail_core::model::AgentSettingsMode::Auto => {
+            " App & settings access is in automatic mode: preference, signature, notification, shortcut, account, custom folder, saved search, and AI provider/model/API key changes apply right away, while deleting accounts or folders still queues for the user's approval."
+        }
+    };
+    format!("{BASE_INSTRUCTIONS} {mode_note}{settings_note}")
 }
 
 pub(crate) struct Ctx {
@@ -315,7 +330,7 @@ async fn dispatch(ctx: &Ctx, msg: Value) -> Option<Value> {
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": tools::list(allow_send(ctx)) }),
+        "tools/list" => json!({ "tools": tools::list(allow_send(ctx), allow_settings(ctx)) }),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return Some(rpc_error(id, -32602, "Missing tool name"));

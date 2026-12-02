@@ -1,3 +1,4 @@
+pub mod ai_catalog;
 pub mod autoconfig;
 mod db;
 mod engine;
@@ -12,8 +13,9 @@ pub mod rules;
 pub mod search;
 pub mod secrets;
 pub mod security;
+pub mod settings;
 mod smtp;
 pub mod text;
 mod worker;
 
-pub use engine::{Engine, AGENT_MODE_KEY};
+pub use engine::{Engine, AGENT_MODE_KEY, AGENT_SETTINGS_MODE_KEY};

@@ -22,10 +22,14 @@ async function apply(mode: ThemeMode) {
   } catch {}
 }
 
-export function hydrateTheme(settings: Record<string, string>) {
+export function hydrateTheme(settings: Record<string, string>, applySystem = false) {
+  const prev = theme.mode;
   const v = settings["theme"];
-  theme.mode = v === "light" || v === "dark" ? v : "system";
-  if (theme.mode !== "system") apply(theme.mode);
+  const next: ThemeMode = v === "light" || v === "dark" ? v : "system";
+  theme.mode = next;
+  if (next !== prev || (!applySystem && next !== "system")) {
+    apply(next);
+  }
 }
 
 export async function setThemeMode(mode: ThemeMode) {
