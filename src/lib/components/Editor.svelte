@@ -9,6 +9,9 @@
     handleEditorEnter,
     handleEditorSpace,
     handleEditorTab,
+    matchFormatShortcut,
+    toggleBlockquote,
+    toggleInlineCode,
   } from "../editor-shortcuts";
   import { api } from "../api";
   import { toast } from "../state.svelte";
@@ -43,10 +46,10 @@
   const TEXT_COLORS = ["#1d1c1a", "#6b6862", "#d6402e", "#e0882a", "#c9a400", "#3f8f4a", "#2f9c95", "#2459e0", "#7a5af8", "#c2417a"];
   const HIGHLIGHTS = ["#fff3a3", "#d7f5d0", "#dbe7ff", "#ffdcec", "#ffe3c2"];
   const STYLES = [
-    { tag: "div", label: "Text" },
-    { tag: "h2", label: "Heading" },
-    { tag: "h3", label: "Subheading" },
-    { tag: "blockquote", label: "Quote" },
+    { tag: "div", label: "Text", shortcut: "⌥⌘0" },
+    { tag: "h2", label: "Heading", shortcut: "⌥⌘1" },
+    { tag: "h3", label: "Subheading", shortcut: "⌥⌘2" },
+    { tag: "blockquote", label: "Quote", shortcut: "⌘⇧9" },
   ];
 
   $effect(() => {
@@ -63,8 +66,12 @@
   }
 
   function restoreSelection() {
-    el?.focus();
     const sel = window.getSelection();
+    if (sel && sel.rangeCount && el?.contains(sel.anchorNode)) {
+      el.focus();
+      return;
+    }
+    el?.focus();
     if (saved && sel) {
       sel.removeAllRanges();
       sel.addRange(saved);
@@ -206,22 +213,37 @@
     if (e.isComposing) return;
     if (isPlainTextPasteShortcut(e)) {
       e.preventDefault();
+      e.stopPropagation();
       void pastePlainText();
       return;
     }
-    if (e.metaKey && e.key.toLowerCase() === "k") {
+    const fmt = matchFormatShortcut(e);
+    if (fmt) {
       e.preventDefault();
-      toggle("link");
-    } else if (e.metaKey && e.shiftKey && e.key.toLowerCase() === "x") {
-      e.preventDefault();
-      exec("strikeThrough");
-    } else if (e.metaKey && e.shiftKey && (e.key === "7" || e.key === "&")) {
-      e.preventDefault();
-      exec("insertOrderedList");
-    } else if (e.metaKey && e.shiftKey && (e.key === "8" || e.key === "*")) {
-      e.preventDefault();
-      exec("insertUnorderedList");
-    } else if (el && e.key === " " && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.stopPropagation();
+      if (e.repeat && !(fmt.kind === "exec" && fmt.repeatable)) return;
+      if (fmt.kind === "exec") {
+        exec(fmt.cmd, fmt.value);
+      } else if (fmt.kind === "link") {
+        toggle("link");
+      } else if (fmt.kind === "inlineCode") {
+        if (el && toggleInlineCode(el)) {
+          refresh();
+          oninput?.();
+        }
+      } else if (fmt.kind === "blockquote") {
+        if (el && toggleBlockquote(el)) {
+          pop = null;
+          refresh();
+          oninput?.();
+        }
+      } else if (fmt.kind === "clearFormat") {
+        exec("removeFormat");
+        exec("formatBlock", "div");
+      }
+      return;
+    }
+    if (el && e.key === " " && !e.metaKey && !e.ctrlKey && !e.altKey) {
       if (handleEditorSpace(el)) {
         e.preventDefault();
         refresh();
@@ -250,6 +272,11 @@
 
   const keep = (e: MouseEvent) => e.preventDefault();
 </script>
+
+<svelte:document
+  onselectionchange={() => {
+    if (el && document.activeElement === el) refresh();
+  }} />
 
 <svelte:window
   onmousedown={(e) => { if (pop && !(e.target as Element).closest?.(".pop, .has-pop")) pop = null; }}
@@ -293,7 +320,10 @@
         {#if pop === "style"}
           <div class="pop menu">
             {#each STYLES as s (s.tag)}
-              <button type="button" class="opt {s.tag}" class:on={block === s.tag} onmousedown={keep} onclick={() => exec("formatBlock", s.tag)}>{s.label}</button>
+              <button type="button" class="opt {s.tag}" class:on={block === s.tag} title="{s.label}  {s.shortcut}" onmousedown={keep} onclick={() => exec("formatBlock", s.tag)}>
+                <span>{s.label}</span>
+                <span class="opt-key">{s.shortcut}</span>
+              </button>
             {/each}
           </div>
         {/if}
@@ -332,9 +362,9 @@
         <button type="button" class="icon-btn" title="Align" onmousedown={keep} onclick={() => toggle("align")}><Icon name={align} size={15} /></button>
         {#if pop === "align"}
           <div class="pop row">
-            <button type="button" class="icon-btn" class:on={align === "alignLeft"} title="Left" onmousedown={keep} onclick={() => exec("justifyLeft")}><Icon name="alignLeft" size={15} /></button>
-            <button type="button" class="icon-btn" class:on={align === "alignCenter"} title="Center" onmousedown={keep} onclick={() => exec("justifyCenter")}><Icon name="alignCenter" size={15} /></button>
-            <button type="button" class="icon-btn" class:on={align === "alignRight"} title="Right" onmousedown={keep} onclick={() => exec("justifyRight")}><Icon name="alignRight" size={15} /></button>
+            <button type="button" class="icon-btn" class:on={align === "alignLeft"} title="Left  ⌘⇧L" onmousedown={keep} onclick={() => exec("justifyLeft")}><Icon name="alignLeft" size={15} /></button>
+            <button type="button" class="icon-btn" class:on={align === "alignCenter"} title="Center  ⌘⇧E" onmousedown={keep} onclick={() => exec("justifyCenter")}><Icon name="alignCenter" size={15} /></button>
+            <button type="button" class="icon-btn" class:on={align === "alignRight"} title="Right  ⌘⇧R" onmousedown={keep} onclick={() => exec("justifyRight")}><Icon name="alignRight" size={15} /></button>
           </div>
         {/if}
       </span>
@@ -358,7 +388,7 @@
         {/if}
       </span>
       <button type="button" class="icon-btn" title="Insert image" onmousedown={keep} onclick={pickImage}><Icon name="image" size={15} /></button>
-      <button type="button" class="icon-btn" title="Clear formatting" onmousedown={keep} onclick={() => { exec("removeFormat"); exec("formatBlock", "div"); }}><Icon name="eraser" size={15} /></button>
+      <button type="button" class="icon-btn" title="Clear formatting  ⌘\" onmousedown={keep} onclick={() => { exec("removeFormat"); exec("formatBlock", "div"); }}><Icon name="eraser" size={15} /></button>
     </div>
     {#if children}<div class="extra">{@render children()}</div>{/if}
   </div>
@@ -451,8 +481,12 @@
     animation: rise 0.12s ease-out;
   }
   .pop.row { display: flex; align-items: center; gap: 4px; }
-  .menu { display: flex; flex-direction: column; min-width: 150px; }
+  .menu { display: flex; flex-direction: column; min-width: 176px; }
   .opt {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
     text-align: left;
     padding: 6px 10px;
     border: 0;
@@ -460,6 +494,7 @@
     background: transparent;
     font-size: 13.5px;
   }
+  .opt-key { font-size: 11px; font-weight: 500; color: var(--muted); }
   .opt:hover { background: var(--hover); }
   .opt.on { background: var(--selected); }
   .opt.h2 { font-size: 17px; font-weight: 650; }

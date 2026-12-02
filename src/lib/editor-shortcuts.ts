@@ -1,5 +1,63 @@
 import { escapeHtml } from "./html";
 
+export type EditorKeyInput = Pick<KeyboardEvent, "key" | "code" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey">;
+
+export type EditorFormatAction =
+  | { kind: "exec"; cmd: string; value?: string; repeatable?: boolean }
+  | { kind: "link" }
+  | { kind: "inlineCode" }
+  | { kind: "blockquote" }
+  | { kind: "clearFormat" };
+
+/**
+ * Matches rich-text formatting keyboard shortcuts in the composer (macOS ⌘-based).
+ * Intentionally requires `metaKey && !ctrlKey` so macOS Emacs/text navigation bindings
+ * (`Ctrl+B`, `Ctrl+E`, `Ctrl+K`, etc.) continue to work natively.
+ */
+export function matchFormatShortcut(e: EditorKeyInput): EditorFormatAction | null {
+  if (!e.metaKey || e.ctrlKey) return null;
+  const key = e.key.toLowerCase();
+  const code = e.code;
+
+  // ⌥⌘0..3 — Text styles (Option mutates `e.key` on macOS, so also match physical `code`).
+  if (e.altKey && !e.shiftKey) {
+    if (code === "Digit0" || key === "0") return { kind: "exec", cmd: "formatBlock", value: "div" };
+    if (code === "Digit1" || key === "1") return { kind: "exec", cmd: "formatBlock", value: "h2" };
+    if (code === "Digit2" || code === "Digit3" || key === "2" || key === "3") {
+      return { kind: "exec", cmd: "formatBlock", value: "h3" };
+    }
+    return null;
+  }
+
+  if (e.altKey) return null;
+
+  // ⌘⇧... — Strikethrough, lists, blockquote, alignment.
+  if (e.shiftKey) {
+    if (key === "x" || code === "KeyX") return { kind: "exec", cmd: "strikeThrough" };
+    if (key === "7" || key === "&" || code === "Digit7") return { kind: "exec", cmd: "insertOrderedList" };
+    if (key === "8" || key === "*" || code === "Digit8") return { kind: "exec", cmd: "insertUnorderedList" };
+    if (key === "9" || key === "(" || code === "Digit9" || key === "." || key === ">" || code === "Period") {
+      return { kind: "blockquote" };
+    }
+    if (key === "l" || code === "KeyL") return { kind: "exec", cmd: "justifyLeft" };
+    if (key === "e" || code === "KeyE") return { kind: "exec", cmd: "justifyCenter" };
+    if (key === "r" || code === "KeyR") return { kind: "exec", cmd: "justifyRight" };
+    return null;
+  }
+
+  // ⌘... — Inline styles, links, indent/outdent, clear formatting.
+  if (key === "b" || code === "KeyB") return { kind: "exec", cmd: "bold" };
+  if (key === "i" || code === "KeyI") return { kind: "exec", cmd: "italic" };
+  if (key === "u" || code === "KeyU") return { kind: "exec", cmd: "underline" };
+  if (key === "k" || code === "KeyK") return { kind: "link" };
+  if (key === "e" || code === "KeyE") return { kind: "inlineCode" };
+  if (key === "\\" || code === "Backslash") return { kind: "clearFormat" };
+  if (key === "]" || code === "BracketRight") return { kind: "exec", cmd: "indent", repeatable: true };
+  if (key === "[" || code === "BracketLeft") return { kind: "exec", cmd: "outdent", repeatable: true };
+
+  return null;
+}
+
 export type BlockShortcut =
   | { kind: "ul" }
   | { kind: "ol" }
@@ -378,5 +436,118 @@ export function handleEditorBackspace(root: HTMLElement): boolean {
   if (!div.firstChild) div.appendChild(document.createElement("br"));
   target.replaceWith(div);
   collapseInsideStart(div);
+  return true;
+}
+
+/**
+ * Toggles inline `<code>` formatting on the current selection or caret inside `root`.
+ * Returns true if the DOM was modified.
+ */
+export function toggleInlineCode(root: HTMLElement): boolean {
+  const sel = window.getSelection();
+  if (!sel || !sel.rangeCount) return false;
+  const range = sel.getRangeAt(0);
+  if (!root.contains(range.commonAncestorContainer)) return false;
+
+  const codeEl =
+    closestWithin(range.startContainer, root, new Set(["CODE"])) ??
+    closestWithin(range.endContainer, root, new Set(["CODE"]));
+
+  if (codeEl) {
+    const wasCollapsed = range.collapsed;
+    const caretOffset = wasCollapsed
+      ? textBeforeRangeIn(codeEl, range).replace(/\u200b/g, "").length
+      : 0;
+    const clean = (codeEl.textContent ?? "").replace(/\u200b/g, "");
+    const parent = codeEl.parentNode;
+    if (!parent) return false;
+
+    if (!clean) {
+      const idx = Array.from(parent.childNodes).indexOf(codeEl);
+      codeEl.remove();
+      const r = document.createRange();
+      r.setStart(parent, idx);
+      r.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(r);
+      return true;
+    }
+
+    const textNode = document.createTextNode(clean);
+    codeEl.replaceWith(textNode);
+    const r = document.createRange();
+    if (wasCollapsed) {
+      r.setStart(textNode, Math.min(caretOffset, clean.length));
+      r.collapse(true);
+    } else {
+      r.selectNodeContents(textNode);
+    }
+    sel.removeAllRanges();
+    sel.addRange(r);
+    return true;
+  }
+
+  if (!range.collapsed) {
+    const text = range.toString();
+    if (!text) return false;
+    const html = `<code>${escapeHtml(text)}</code>`;
+    if (typeof document.execCommand === "function" && document.execCommand("insertHTML", false, html)) {
+      return true;
+    }
+    range.deleteContents();
+    const code = document.createElement("code");
+    code.textContent = text;
+    range.insertNode(code);
+    const r = document.createRange();
+    r.selectNodeContents(code);
+    sel.removeAllRanges();
+    sel.addRange(r);
+    return true;
+  }
+
+  const code = document.createElement("code");
+  const zws = document.createTextNode("\u200b");
+  code.appendChild(zws);
+  range.insertNode(code);
+  const r = document.createRange();
+  r.setStart(zws, 1);
+  r.collapse(true);
+  sel.removeAllRanges();
+  sel.addRange(r);
+  return true;
+}
+
+/**
+ * Toggles `<blockquote>` on the current block: enters a blockquote if outside one,
+ * or reverts back to normal `<div>` text if already inside one.
+ */
+export function toggleBlockquote(root: HTMLElement): boolean {
+  const sel = window.getSelection();
+  if (!sel || !sel.rangeCount) return false;
+  const range = sel.getRangeAt(0);
+  if (!root.contains(range.startContainer)) return false;
+
+  const quote = closestWithin(range.startContainer, root, new Set(["BLOCKQUOTE"]));
+  if (quote) {
+    if (typeof document.execCommand === "function" && document.execCommand("formatBlock", false, "div")) {
+      return true;
+    }
+    const div = document.createElement("div");
+    while (quote.firstChild) div.appendChild(quote.firstChild);
+    if (!div.firstChild) div.appendChild(document.createElement("br"));
+    quote.replaceWith(div);
+    collapseInsideStart(div);
+    return true;
+  }
+
+  if (typeof document.execCommand === "function" && document.execCommand("formatBlock", false, "blockquote")) {
+    return true;
+  }
+  const block = currentBlock(range.startContainer, root);
+  if (block === root) return false;
+  const bq = document.createElement("blockquote");
+  while (block.firstChild) bq.appendChild(block.firstChild);
+  block.replaceWith(bq);
+  collapseInsideStart(bq);
   return true;
 }

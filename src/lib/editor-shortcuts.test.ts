@@ -5,7 +5,11 @@ import {
   handleEditorSpace,
   handleEditorTab,
   matchBlockShortcut,
+  matchFormatShortcut,
   matchInlineShortcut,
+  toggleBlockquote,
+  toggleInlineCode,
+  type EditorKeyInput,
 } from "./editor-shortcuts";
 
 function setCaret(node: Node, offset: number) {
@@ -16,6 +20,65 @@ function setCaret(node: Node, offset: number) {
   sel.removeAllRanges();
   sel.addRange(r);
 }
+
+function key(overrides: Partial<EditorKeyInput> & { key: string }): EditorKeyInput {
+  return {
+    code: "",
+    metaKey: false,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    ...overrides,
+  };
+}
+
+function setRange(startNode: Node, startOffset: number, endNode: Node, endOffset: number) {
+  const r = document.createRange();
+  r.setStart(startNode, startOffset);
+  r.setEnd(endNode, endOffset);
+  const sel = window.getSelection()!;
+  sel.removeAllRanges();
+  sel.addRange(r);
+}
+
+describe("matchFormatShortcut", () => {
+  it("matches inline formatting shortcuts (bold, italic, underline, strike, code, link, clear)", () => {
+    expect(matchFormatShortcut(key({ key: "b", code: "KeyB", metaKey: true }))).toEqual({ kind: "exec", cmd: "bold" });
+    expect(matchFormatShortcut(key({ key: "B", code: "KeyB", metaKey: true }))).toEqual({ kind: "exec", cmd: "bold" });
+    expect(matchFormatShortcut(key({ key: "i", code: "KeyI", metaKey: true }))).toEqual({ kind: "exec", cmd: "italic" });
+    expect(matchFormatShortcut(key({ key: "u", code: "KeyU", metaKey: true }))).toEqual({ kind: "exec", cmd: "underline" });
+    expect(matchFormatShortcut(key({ key: "x", code: "KeyX", metaKey: true, shiftKey: true }))).toEqual({ kind: "exec", cmd: "strikeThrough" });
+    expect(matchFormatShortcut(key({ key: "e", code: "KeyE", metaKey: true }))).toEqual({ kind: "inlineCode" });
+    expect(matchFormatShortcut(key({ key: "k", code: "KeyK", metaKey: true }))).toEqual({ kind: "link" });
+    expect(matchFormatShortcut(key({ key: "\\", code: "Backslash", metaKey: true }))).toEqual({ kind: "clearFormat" });
+  });
+
+  it("matches lists, blockquote, indent/outdent, alignment, and heading shortcuts", () => {
+    expect(matchFormatShortcut(key({ key: "&", code: "Digit7", metaKey: true, shiftKey: true }))).toEqual({ kind: "exec", cmd: "insertOrderedList" });
+    expect(matchFormatShortcut(key({ key: "*", code: "Digit8", metaKey: true, shiftKey: true }))).toEqual({ kind: "exec", cmd: "insertUnorderedList" });
+    expect(matchFormatShortcut(key({ key: "(", code: "Digit9", metaKey: true, shiftKey: true }))).toEqual({ kind: "blockquote" });
+    expect(matchFormatShortcut(key({ key: ">", code: "Period", metaKey: true, shiftKey: true }))).toEqual({ kind: "blockquote" });
+    expect(matchFormatShortcut(key({ key: "]", code: "BracketRight", metaKey: true }))).toEqual({ kind: "exec", cmd: "indent", repeatable: true });
+    expect(matchFormatShortcut(key({ key: "[", code: "BracketLeft", metaKey: true }))).toEqual({ kind: "exec", cmd: "outdent", repeatable: true });
+    expect(matchFormatShortcut(key({ key: "L", code: "KeyL", metaKey: true, shiftKey: true }))).toEqual({ kind: "exec", cmd: "justifyLeft" });
+    expect(matchFormatShortcut(key({ key: "E", code: "KeyE", metaKey: true, shiftKey: true }))).toEqual({ kind: "exec", cmd: "justifyCenter" });
+    expect(matchFormatShortcut(key({ key: "R", code: "KeyR", metaKey: true, shiftKey: true }))).toEqual({ kind: "exec", cmd: "justifyRight" });
+    // Option+Digit produces dead/special characters on macOS; verify matching via physical code.
+    expect(matchFormatShortcut(key({ key: "º", code: "Digit0", metaKey: true, altKey: true }))).toEqual({ kind: "exec", cmd: "formatBlock", value: "div" });
+    expect(matchFormatShortcut(key({ key: "¡", code: "Digit1", metaKey: true, altKey: true }))).toEqual({ kind: "exec", cmd: "formatBlock", value: "h2" });
+    expect(matchFormatShortcut(key({ key: "™", code: "Digit2", metaKey: true, altKey: true }))).toEqual({ kind: "exec", cmd: "formatBlock", value: "h3" });
+    expect(matchFormatShortcut(key({ key: "£", code: "Digit3", metaKey: true, altKey: true }))).toEqual({ kind: "exec", cmd: "formatBlock", value: "h3" });
+  });
+
+  it("ignores non-Cmd keys and macOS Ctrl bindings", () => {
+    expect(matchFormatShortcut(key({ key: "b", code: "KeyB" }))).toBeNull();
+    expect(matchFormatShortcut(key({ key: "b", code: "KeyB", ctrlKey: true }))).toBeNull();
+    expect(matchFormatShortcut(key({ key: "b", code: "KeyB", metaKey: true, ctrlKey: true }))).toBeNull();
+    expect(matchFormatShortcut(key({ key: "b", code: "KeyB", metaKey: true, shiftKey: true }))).toBeNull();
+    expect(matchFormatShortcut(key({ key: "b", code: "KeyB", metaKey: true, altKey: true }))).toBeNull();
+    expect(matchFormatShortcut(key({ key: "v", code: "KeyV", metaKey: true }))).toBeNull();
+  });
+});
 
 describe("matchBlockShortcut", () => {
   it("recognizes list, quote, and heading prefixes", () => {
@@ -190,6 +253,50 @@ describe("DOM editor shortcut handlers", () => {
       setCaret(h2Text, 0);
       expect(handleEditorBackspace(root)).toBe(true);
       expect(root.innerHTML).toBe("<div>Title</div>");
+    } finally {
+      document.execCommand = prev;
+      root.remove();
+    }
+  });
+
+  it("toggles inline <code> around a selection and unwraps when toggled again", () => {
+    const root = document.createElement("div");
+    root.innerHTML = "<div>run npm test now</div>";
+    document.body.appendChild(root);
+    const text = root.firstChild!.firstChild!;
+    const prev = document.execCommand;
+    document.execCommand = vi.fn().mockReturnValue(false);
+    try {
+      setRange(text, 4, text, 12);
+      expect(toggleInlineCode(root)).toBe(true);
+      expect(root.innerHTML).toBe("<div>run <code>npm test</code> now</div>");
+
+      // Toggling again while inside <code> unwraps back to plain text.
+      const codeText = root.querySelector("code")!.firstChild!;
+      setCaret(codeText, 3);
+      expect(toggleInlineCode(root)).toBe(true);
+      expect(root.querySelector("code")).toBeNull();
+      expect(root.textContent).toBe("run npm test now");
+    } finally {
+      document.execCommand = prev;
+      root.remove();
+    }
+  });
+
+  it("toggles blockquote on and off", () => {
+    const root = document.createElement("div");
+    root.innerHTML = "<div>quoted text</div>";
+    document.body.appendChild(root);
+    const prev = document.execCommand;
+    document.execCommand = vi.fn().mockReturnValue(false);
+    try {
+      setCaret(root.firstChild!.firstChild!, 2);
+      expect(toggleBlockquote(root)).toBe(true);
+      expect(root.innerHTML).toBe("<blockquote>quoted text</blockquote>");
+
+      setCaret(root.querySelector("blockquote")!.firstChild!, 2);
+      expect(toggleBlockquote(root)).toBe(true);
+      expect(root.innerHTML).toBe("<div>quoted text</div>");
     } finally {
       document.execCommand = prev;
       root.remove();

@@ -15,6 +15,17 @@
     { label: "Pick snooze preset", keys: ["1–5"] },
     { label: "Clear selection / Exit AI", keys: ["Esc"] },
   ];
+  const formatting = [
+    { label: "Bold / Italic / Underline", keys: ["⌘B", "⌘I", "⌘U"] },
+    { label: "Strikethrough / Inline code", keys: ["⌘⇧X", "⌘E"] },
+    { label: "Insert link", keys: ["⌘K"] },
+    { label: "Bulleted / Numbered list", keys: ["⌘⇧8", "⌘⇧7"] },
+    { label: "Quote", keys: ["⌘⇧9", "⌘⇧."] },
+    { label: "Indent / Outdent", keys: ["⌘]", "⌘["] },
+    { label: "Align left / center / right", keys: ["⌘⇧L", "⌘⇧E", "⌘⇧R"] },
+    { label: "Text / Heading / Subheading", keys: ["⌥⌘0–2"] },
+    { label: "Clear formatting", keys: ["⌘\\"] },
+  ];
 </script>
 
 <Modal label="Keyboard shortcuts" {onclose} medium>
@@ -47,6 +58,19 @@
             <span class="label">{ex.label}</span>
             <span class="keys">
               {#each ex.keys as k (k)}
+                <span class="kbd">{k}</span>
+              {/each}
+            </span>
+          </div>
+        {/each}
+      </div>
+      <div class="group">
+        <h3>Formatting</h3>
+        {#each formatting as fmt (fmt.label)}
+          <div class="row">
+            <span class="label">{fmt.label}</span>
+            <span class="keys">
+              {#each fmt.keys as k (k)}
                 <span class="kbd">{k}</span>
               {/each}
             </span>
