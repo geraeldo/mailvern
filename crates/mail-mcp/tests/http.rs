@@ -78,7 +78,7 @@ async fn approval_mode_queues_rule_and_mail_changes_and_blocks_sending() {
 
     // Trying conditions changes nothing and shows the matches.
     let (out, err) = tool(addr, "test_rule", json!({ "conditions": [{ "field": "from", "value": "maya" }] })).await;
-    assert!(!err && out.starts_with("1 of the latest 2 messages in the Inbox match"), "{out}");
+    assert!(!err && out.starts_with("1 of the latest 2 messages in Inbox and custom folders match"), "{out}");
 
     // In default approval mode, creating a rule queues for approval instead of modifying rules.
     let (out, err) = tool(
@@ -98,7 +98,7 @@ async fn approval_mode_queues_rule_and_mail_changes_and_blocks_sending() {
     // Approving creates the rule live without waiting for a second approval.
     engine.approve_agent_action(qid).await.unwrap();
     let (out, _) = tool(addr, "list_rules", json!({})).await;
-    assert!(out.starts_with("1 rules") && out.contains("(on, every account, added by agent)"), "{out}");
+    assert!(out.starts_with("1 rules") && out.contains("(on, every account, Inbox & custom folders, added by agent)"), "{out}");
     let rid = rule_id(&out);
 
     // Updating and deleting also queue in approval mode and validate before queueing.

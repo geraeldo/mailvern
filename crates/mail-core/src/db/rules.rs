@@ -177,13 +177,22 @@ impl Db {
         Ok(c.query_row(&sql, [id], Self::facts_row).optional()?)
     }
 
-    /// The newest stored messages in a folder, or in the Inbox of one or every account.
-    pub fn rule_candidates(&self, account_id: Option<i64>, folder_id: Option<i64>, limit: usize) -> Result<Vec<crate::rules::Facts>> {
+    /// The newest stored messages in `folder_id`, or matching `folder_scope` for one or every account.
+    pub fn rule_candidates(
+        &self,
+        account_id: Option<i64>,
+        folder_scope: RuleFolderScope,
+        folder_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<crate::rules::Facts>> {
         let c = self.r();
-        let (scope, arg): (&str, Option<i64>) = match (folder_id, account_id) {
-            (Some(f), _) => ("m.folder_id = ?1", Some(f)),
-            (None, Some(a)) => ("f.role = 'inbox' AND m.account_id = ?1", Some(a)),
-            (None, None) => ("f.role = 'inbox' AND ?1 IS NULL", None),
+        let (scope, arg): (&str, Option<i64>) = match (folder_id, folder_scope, account_id) {
+            (Some(f), _, _) => ("m.folder_id = ?1", Some(f)),
+            (None, RuleFolderScope::Folder { folder_id: f }, _) => ("m.folder_id = ?1", Some(f)),
+            (None, RuleFolderScope::Inbox, Some(a)) => ("f.role = 'inbox' AND m.account_id = ?1", Some(a)),
+            (None, RuleFolderScope::Inbox, None) => ("f.role = 'inbox' AND ?1 IS NULL", None),
+            (None, RuleFolderScope::InboxAndCustom, Some(a)) => ("(f.role = 'inbox' OR f.role IS NULL) AND m.account_id = ?1", Some(a)),
+            (None, RuleFolderScope::InboxAndCustom, None) => ("(f.role = 'inbox' OR f.role IS NULL) AND ?1 IS NULL", None),
         };
         let sql = format!(
             "SELECT {} FROM messages m JOIN folders f ON f.id = m.folder_id WHERE {scope} ORDER BY m.date DESC LIMIT ?2",

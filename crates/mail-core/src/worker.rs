@@ -1545,9 +1545,9 @@ impl Worker {
             },
         )?;
 
-        // Step 4: Queue newly arrived Inbox mail for rules AFTER reconciliation completes,
+        // Step 4: Queue newly arrived Inbox & custom-folder mail for rules AFTER reconciliation completes,
         // so rule moves/flag changes never race with `reconcile_flags` on the same sync pass.
-        if role == Some("inbox") && was_synced && !newly_added_ids.is_empty() {
+        if matches!(role, Some("inbox") | None) && was_synced && !newly_added_ids.is_empty() {
             self.db.queue_for_rules(self.account.id, &newly_added_ids, now_secs())?;
             self.rules_wake.notify_one();
         }

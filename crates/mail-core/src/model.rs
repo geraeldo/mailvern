@@ -322,6 +322,20 @@ impl RuleAction {
     }
 }
 
+/// Which folders a rule applies to.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum RuleFolderScope {
+    /// Inbox and all custom (non-system) folders.
+    #[default]
+    InboxAndCustom,
+    /// Inbox only.
+    Inbox,
+    /// One specific folder (must belong to `rule.account_id`).
+    #[serde(rename_all = "camelCase")]
+    Folder { folder_id: i64 },
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Rule {
@@ -333,6 +347,9 @@ pub struct Rule {
     /// Only mail arriving in this account. None: every account.
     #[serde(default)]
     pub account_id: Option<i64>,
+    /// Which folders this rule applies to. Default: Inbox and all custom folders.
+    #[serde(default)]
+    pub folder_scope: RuleFolderScope,
     /// All conditions must hold (true) or any one of them (false).
     #[serde(default = "yes")]
     pub match_all: bool,

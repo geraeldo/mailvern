@@ -212,8 +212,8 @@ export function installMock() {
   // Rules: one live rule, and one an agent added that waits for approval.
   let ruleId = 2;
   const rules: any[] = [
-    { id: 1, name: "Newsletters", enabled: true, accountId: null, matchAll: true, conditions: [{ field: "subject", op: "contains", value: "digest" }], exceptions: [], actions: [{ type: "archive" }, { type: "markRead" }], stop: false, origin: "user", needsApproval: false, pausedReason: null },
-    { id: 2, name: "Forward invoices to accounting", enabled: false, accountId: 1, matchAll: true, conditions: [{ field: "subject", op: "regex", value: "invoice|receipt" }], exceptions: [], actions: [{ type: "forward", to: ["accounting@acme.co"] }], stop: false, origin: "agent", needsApproval: true, pausedReason: null },
+    { id: 1, name: "Newsletters", enabled: true, accountId: null, folderScope: { type: "inboxAndCustom" }, matchAll: true, conditions: [{ field: "subject", op: "contains", value: "digest" }], exceptions: [], actions: [{ type: "archive" }, { type: "markRead" }], stop: false, origin: "user", needsApproval: false, pausedReason: null },
+    { id: 2, name: "Forward invoices to accounting", enabled: false, accountId: 1, folderScope: { type: "inboxAndCustom" }, matchAll: true, conditions: [{ field: "subject", op: "regex", value: "invoice|receipt" }], exceptions: [], actions: [{ type: "forward", to: ["accounting@acme.co"] }], stop: false, origin: "agent", needsApproval: true, pausedReason: null },
   ];
   const ruleLog: any[] = [
     { id: 1, ruleId: 1, ruleName: "Newsletters", accountId: 1, subject: "Weekly digest", fromAddr: "news@product.io", action: { type: "archive" }, at: Math.floor(Date.now() / 1000) - 3600, undone: false, canUndo: true },
@@ -231,7 +231,14 @@ export function installMock() {
     return pos && !r.exceptions.some(test);
   };
   const ruleCandidates = (r: any, folderId: number | null) =>
-    messages.filter((m) => (folderId ? m.folderId === folderId : folders.find((f) => f.id === m.folderId)?.role === "inbox" && (r.accountId == null || m.accountId === r.accountId)));
+    messages.filter((m) => {
+      if (folderId) return m.folderId === folderId;
+      const scope = r.folderScope ?? { type: "inboxAndCustom" };
+      if (scope.type === "folder") return m.folderId === scope.folderId;
+      const role = folders.find((f) => f.id === m.folderId)?.role ?? null;
+      const roleOk = scope.type === "inbox" ? role === "inbox" : role === "inbox" || role == null;
+      return roleOk && (r.accountId == null || m.accountId === r.accountId);
+    });
   const checkRule = (r: any) => {
     if (!r.name.trim()) throw "Give the rule a name";
     if (!r.actions.length) throw "Add at least one action";

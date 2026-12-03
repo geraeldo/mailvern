@@ -1,5 +1,5 @@
 // Rules: what the Rules settings show and edit, and the words used to describe a rule.
-import { api, type Detail, type Rule, type RuleAction, type RuleCondition, type RuleFacts, type RuleField, type RuleOp, type SnoozeUntil } from "./api";
+import { api, type Detail, type Rule, type RuleAction, type RuleCondition, type RuleFacts, type RuleField, type RuleFolderScope, type RuleOp, type SnoozeUntil } from "./api";
 import { folderById, openSettings, toast, ui } from "./state.svelte";
 
 export const rulesUi = $state({
@@ -78,6 +78,7 @@ export function blankRule(): Rule {
     name: "",
     enabled: true,
     accountId: null,
+    folderScope: { type: "inboxAndCustom" },
     matchAll: true,
     conditions: [],
     exceptions: [],
@@ -117,6 +118,13 @@ export function actionText(a: RuleAction): string {
     case "reply": return "auto-reply";
     default: return (ACTIONS.find((x) => x.value === a.type)?.label ?? a.type).toLowerCase();
   }
+}
+
+/** Human-readable place name for a rule's scope (e.g. "your Inboxes and custom folders", "the Inbox", "“Work”"). */
+export function ruleScopePlace(scope: RuleFolderScope, accountId: number | null): string {
+  if (scope.type === "folder") return `“${folderById(scope.folderId)?.name ?? "that folder"}”`;
+  if (scope.type === "inbox") return accountId == null ? "your Inboxes" : "the Inbox";
+  return accountId == null ? "your Inboxes and custom folders" : "Inbox and custom folders";
 }
 
 /** Just the matching conditions in plain words (without account or actions). */

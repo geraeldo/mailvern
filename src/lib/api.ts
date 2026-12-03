@@ -268,6 +268,10 @@ export type RuleAction =
   | { type: "skipNotification" }
   | { type: "forward"; to: string[] }
   | { type: "reply"; subject: string | null; text: string };
+export type RuleFolderScope =
+  | { type: "inboxAndCustom" }
+  | { type: "inbox" }
+  | { type: "folder"; folderId: number };
 export type Rule = {
   /** 0 for a rule not saved yet. */
   id: number;
@@ -275,6 +279,8 @@ export type Rule = {
   enabled: boolean;
   /** Only mail arriving in this account; null: every account. */
   accountId: number | null;
+  /** Which folders this rule applies to. Default: Inbox and all custom folders. */
+  folderScope: RuleFolderScope;
   /** All conditions must hold, or any one. */
   matchAll: boolean;
   /** None: every new message. */

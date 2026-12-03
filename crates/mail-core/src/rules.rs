@@ -205,6 +205,23 @@ pub fn validate(rule: &Rule, folders: &[Folder], mine: &[String]) -> Result<(), 
         return Err("Add at least one action".into());
     }
     Compiled::new(rule, mine)?;
+    match rule.folder_scope {
+        RuleFolderScope::InboxAndCustom | RuleFolderScope::Inbox => {}
+        RuleFolderScope::Folder { folder_id } => {
+            let Some(account_id) = rule.account_id else {
+                return Err("Choose an account: a rule for a specific folder works in one account".into());
+            };
+            let Some(f) = folders.iter().find(|f| f.id == folder_id) else {
+                return Err("The folder for this rule no longer exists".into());
+            };
+            if f.account_id != account_id {
+                return Err(format!("“{}” is in another account than the rule", f.name));
+            }
+            if f.role.is_some() && f.role.as_deref() != Some("inbox") {
+                return Err(format!("Rules can only run on Inbox or custom folders, not “{}”", f.name));
+            }
+        }
+    }
     if rule.actions.iter().filter(|a| a.relocates()).count() > 1 {
         return Err("A rule can move a message to one place only: keep one of Move, Archive, Delete, Junk and Snooze".into());
     }
@@ -436,6 +453,7 @@ mod tests {
             name: "Test".into(),
             enabled: true,
             account_id: None,
+            folder_scope: RuleFolderScope::default(),
             match_all: true,
             conditions,
             exceptions: vec![],
@@ -527,6 +545,21 @@ mod tests {
         assert!(ok(&r).is_ok());
         r.actions = vec![RuleAction::Reply { subject: None, text: " ".into() }];
         assert!(ok(&r).is_err());
+
+        // Folder scope validation.
+        let folders = vec![
+            Folder { id: 7, account_id: 1, path: "Dev".into(), name: "Dev".into(), role: None, unread: 0, position: None },
+            Folder { id: 8, account_id: 1, path: "Archive".into(), name: "Archive".into(), role: Some("archive".into()), unread: 0, position: None },
+        ];
+        let mut r = rule(vec![]);
+        r.folder_scope = RuleFolderScope::Folder { folder_id: 7 };
+        assert!(validate(&r, &folders, &mine()).unwrap_err().contains("Choose an account"));
+        r.account_id = Some(2);
+        assert!(validate(&r, &folders, &mine()).unwrap_err().contains("another account"));
+        r.account_id = Some(1);
+        assert!(validate(&r, &folders, &mine()).is_ok());
+        r.folder_scope = RuleFolderScope::Folder { folder_id: 8 };
+        assert!(validate(&r, &folders, &mine()).unwrap_err().contains("Inbox or custom folders"));
     }
 
     #[test]

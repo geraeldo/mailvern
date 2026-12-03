@@ -27,6 +27,14 @@ struct Applied {
     quiet: bool,
 }
 
+fn scope_matches(scope: RuleFolderScope, f: &Facts) -> bool {
+    match scope {
+        RuleFolderScope::InboxAndCustom => matches!(f.role.as_deref(), Some("inbox") | None),
+        RuleFolderScope::Inbox => f.role.as_deref() == Some("inbox"),
+        RuleFolderScope::Folder { folder_id } => f.folder_id == folder_id,
+    }
+}
+
 impl Engine {
     // ---------- managing rules ----------
 
@@ -91,6 +99,7 @@ impl Engine {
                         o.needs_approval
                             || (!o.enabled && rule.enabled)
                             || o.account_id != rule.account_id
+                            || o.folder_scope != rule.folder_scope
                             || o.match_all != rule.match_all
                             || o.conditions != rule.conditions
                             || o.exceptions != rule.exceptions
@@ -149,11 +158,11 @@ impl Engine {
 
     // ---------- trying rules on mail that's already here ----------
 
-    /// Which recent messages a rule matches: in `folder_id`, or else the Inbox of the
-    /// rule's account (every Inbox when it has none). Doesn't download anything.
+    /// Which recent messages a rule matches: in `folder_id`, or else matching the rule's
+    /// `folder_scope` in its account (every account when it has none). Doesn't download anything.
     pub fn test_rule(&self, rule: &Rule, folder_id: Option<i64>) -> Result<RuleTest> {
         let compiled = Compiled::new(rule, &self.my_addresses()?).map_err(|e| anyhow!(e))?;
-        let candidates = self.db.rule_candidates(rule.account_id, folder_id, SCAN_LIMIT)?;
+        let candidates = self.db.rule_candidates(rule.account_id, rule.folder_scope, folder_id, SCAN_LIMIT)?;
         let scanned = candidates.len();
         let mut without_body = 0;
         let mut hits = Vec::new();
@@ -193,7 +202,7 @@ impl Engine {
         let mine = self.my_addresses()?;
         let compiled = Compiled::new(&rule, &mine).map_err(|e| anyhow!(e))?;
         let mut run = RuleRun::default();
-        for f in self.db.rule_candidates(rule.account_id, folder_id, SCAN_LIMIT)? {
+        for f in self.db.rule_candidates(rule.account_id, rule.folder_scope, folder_id, SCAN_LIMIT)? {
             if self.check_stored(&compiled, &f)? == Some(true) {
                 run.matched += 1;
                 self.apply(&[&rule], &f, include_sending, &mine, &mut run).await;
@@ -318,7 +327,7 @@ impl Engine {
                     eprintln!("rules: {e:#}");
                     Applied::default()
                 });
-                if !f.seen && !applied.relocated && !applied.read && !applied.quiet && now() - queued_at < STALE_AFTER {
+                if f.role.as_deref() == Some("inbox") && !f.seen && !applied.relocated && !applied.read && !applied.quiet && now() - queued_at < STALE_AFTER {
                     announce.push(f);
                 }
             }
@@ -347,7 +356,7 @@ impl Engine {
         let mut body: Option<String> = None;
         let mut matched = Vec::new();
         for (r, c) in rules {
-            if !r.account_id.is_none_or(|a| a == f.account_id) {
+            if !r.account_id.is_none_or(|a| a == f.account_id) || !scope_matches(r.folder_scope, f) {
                 continue;
             }
             let mut v = c.check(f, body.as_deref());
@@ -425,21 +434,23 @@ impl Engine {
             self.log(rule, f, a);
         }
         if let Some((rule, a)) = first(RuleAction::relocates) {
-            let ids = [f.id];
-            let res = match a {
-                RuleAction::Move { folder_id } => self.move_to(&ids, *folder_id),
-                RuleAction::Archive => self.archive(&ids),
-                RuleAction::Trash => self.trash(&ids),
-                RuleAction::Junk => self.junk(&ids),
-                RuleAction::Snooze { until } => self.snooze(&ids, rules::snooze_until(*until, chrono::Local::now())),
-                _ => Ok(()),
-            };
-            match res {
-                Ok(()) => {
-                    applied.relocated = true;
-                    self.log(rule, f, a);
+            if !matches!(a, RuleAction::Move { folder_id } if *folder_id == f.folder_id) {
+                let ids = [f.id];
+                let res = match a {
+                    RuleAction::Move { folder_id } => self.move_to(&ids, *folder_id),
+                    RuleAction::Archive => self.archive(&ids),
+                    RuleAction::Trash => self.trash(&ids),
+                    RuleAction::Junk => self.junk(&ids),
+                    RuleAction::Snooze { until } => self.snooze(&ids, rules::snooze_until(*until, chrono::Local::now())),
+                    _ => Ok(()),
+                };
+                match res {
+                    Ok(()) => {
+                        applied.relocated = true;
+                        self.log(rule, f, a);
+                    }
+                    Err(e) => eprintln!("rules: “{}”: {e:#}", rule.name),
                 }
-                Err(e) => eprintln!("rules: “{}”: {e:#}", rule.name),
             }
         }
         applied
@@ -550,7 +561,7 @@ mod tests {
 
     fn inbox_ids(e: &Engine, account: i64) -> Vec<i64> {
         let inbox = e.db.folder_by_role(account, "inbox").unwrap().unwrap().0;
-        e.db.rule_candidates(None, Some(inbox), 100).unwrap().iter().map(|f| f.id).collect()
+        e.db.rule_candidates(None, RuleFolderScope::InboxAndCustom, Some(inbox), 100).unwrap().iter().map(|f| f.id).collect()
     }
 
     fn rule(name: &str, conditions: Vec<RuleCondition>, actions: Vec<RuleAction>) -> Rule {
@@ -559,6 +570,7 @@ mod tests {
             name: name.into(),
             enabled: true,
             account_id: None,
+            folder_scope: RuleFolderScope::default(),
             match_all: true,
             conditions,
             exceptions: vec![],
@@ -740,7 +752,7 @@ mod tests {
         // Archiving a message that is already in Archive must not delete it locally.
         s.engine.archive(&ids).unwrap();
         assert!(s.rx.try_recv().is_err());
-        assert_eq!(s.engine.db.rule_candidates(None, Some(archive), 10).unwrap().len(), 1);
+        assert_eq!(s.engine.db.rule_candidates(None, RuleFolderScope::InboxAndCustom, Some(archive), 10).unwrap().len(), 1);
 
         // Undoing a MarkRead when the message isn't cached yet returns an error and leaves can_undo = true.
         let r = s.engine.save_rule(rule("Read", vec![from("shop")], vec![RuleAction::MarkRead]), false).unwrap();
@@ -816,5 +828,61 @@ mod tests {
         assert_eq!(s.engine.badge_count().unwrap(), 0);
         s.engine.set_account_alerts(a2, false, "all").unwrap();
         assert_eq!(s.engine.badge_count().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn folder_scope_default_includes_custom_folders_and_respects_inbox_and_specific_folder() {
+        let s = setup(vec![]);
+        let inbox = s.engine.db.folder_by_role(s.account, "inbox").unwrap().unwrap().0;
+        let archive = s.engine.db.folder_by_role(s.account, "archive").unwrap().unwrap().0;
+        let dev = s.engine.folders().unwrap().into_iter().find(|f| f.name == "Dev").unwrap().id;
+
+        let m_inbox = mail("TikTok <no-reply@notifications.tiktok.com>", "In inbox", "tt1@x", "");
+        let m_dev = mail("TikTok <no-reply@notifications.tiktok.com>", "In custom folder", "tt2@x", "");
+        let m_arch = mail("TikTok <no-reply@notifications.tiktok.com>", "In archive", "tt3@x", "");
+        let id_inbox = s.engine.db.insert_messages(s.account, inbox, &[crate::parse::parse_header(1, &m_inbox, false, false, 10, now())]).unwrap();
+        let id_dev = s.engine.db.insert_messages(s.account, dev, &[crate::parse::parse_header(2, &m_dev, false, false, 10, now() + 1)]).unwrap();
+        let _id_arch = s.engine.db.insert_messages(s.account, archive, &[crate::parse::parse_header(3, &m_arch, false, false, 10, now() + 2)]).unwrap();
+
+        let cond = vec![RuleCondition { field: RuleField::FromDomain, op: RuleOp::Is, value: "tiktok.com".into() }];
+
+        // Default scope (InboxAndCustom) matches Inbox + Dev, never Archive.
+        let r_default = rule("Default", cond.clone(), vec![RuleAction::MarkRead]);
+        assert_eq!(s.engine.test_rule(&r_default, None).unwrap().count, 2);
+
+        // Inbox-only scope matches only Inbox.
+        let mut r_inbox = rule("Inbox only", cond.clone(), vec![RuleAction::MarkRead]);
+        r_inbox.folder_scope = RuleFolderScope::Inbox;
+        assert_eq!(s.engine.test_rule(&r_inbox, None).unwrap().count, 1);
+
+        // Specific folder scope matches only Dev.
+        let mut r_dev = rule("Dev only", cond.clone(), vec![RuleAction::MarkRead]);
+        r_dev.account_id = Some(s.account);
+        r_dev.folder_scope = RuleFolderScope::Folder { folder_id: dev };
+        assert_eq!(s.engine.test_rule(&r_dev, None).unwrap().count, 1);
+
+        // Live queue: custom folder runs rule, does NOT emit NewMail notification, and skips no-op same-folder Move.
+        let mut rx = s.engine.subscribe();
+        let mut r_live = rule("Dev read+move", cond, vec![RuleAction::MarkRead, RuleAction::Move { folder_id: dev }]);
+        r_live.account_id = Some(s.account);
+        r_live.folder_scope = RuleFolderScope::Folder { folder_id: dev };
+        s.engine.save_rule(r_live, false).unwrap();
+
+        run_queue(&s, &id_dev).await;
+        assert!(s.engine.db.rule_facts(id_dev[0]).unwrap().unwrap().seen);
+        // Only MarkRead was logged; moving Dev -> Dev was skipped.
+        let log = s.engine.rule_activity(10).unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].action, RuleAction::MarkRead);
+        // Custom folder arrival does not trigger NewMail notification.
+        let mut notified = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, Event::NewMail { .. }) {
+                notified = true;
+            }
+        }
+        assert!(!notified);
+        // Inbox message untouched by Dev-only rule.
+        assert!(!s.engine.db.rule_facts(id_inbox[0]).unwrap().unwrap().seen);
     }
 }

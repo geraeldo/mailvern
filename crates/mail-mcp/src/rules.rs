@@ -10,7 +10,7 @@ use crate::tools::{parse, text, Out};
 use crate::Ctx;
 use anyhow::{bail, Result};
 use mail_core::model::{
-    AgentActionPreview, AgentActionSpec, AgentMode, Rule, RuleAction, RuleCondition, RuleField, RuleOp, SnoozeUntil,
+    AgentActionPreview, AgentActionSpec, AgentMode, Rule, RuleAction, RuleCondition, RuleField, RuleFolderScope, RuleOp, SnoozeUntil,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -43,9 +43,19 @@ fn rule_properties() -> Value {
         "required": ["type"],
         "additionalProperties": false,
     });
+    let folder_scope = json!({
+        "type": "object",
+        "properties": {
+            "type": { "type": "string", "enum": ["inboxAndCustom", "inbox", "folder"], "description": "inboxAndCustom (default): Inbox and all custom folders. inbox: Inbox only. folder: one specific folder (requires folderId and accountId)." },
+            "folderId": { "type": "integer", "description": "For type folder: a folder id from list_folders, in the rule's account." },
+        },
+        "required": ["type"],
+        "additionalProperties": false,
+    });
     json!({
         "name": { "type": "string", "description": "A short name." },
-        "accountId": { "type": ["integer", "null"], "description": "Only mail arriving in this account (ids from list_folders). Leave out or null for every account. Needed for move." },
+        "accountId": { "type": ["integer", "null"], "description": "Only mail arriving in this account (ids from list_folders). Leave out or null for every account. Needed for move or folderScope type folder." },
+        "folderScope": folder_scope,
         "matchAll": { "type": "boolean", "description": "true (default): all conditions must hold. false: any one." },
         "conditions": { "type": "array", "items": condition, "description": "Empty: every new message." },
         "exceptions": { "type": "array", "items": condition, "description": "The rule doesn't apply when any of these holds." },
@@ -186,6 +196,11 @@ fn describe(r: &Rule, names: &Names) -> String {
         "off".into()
     };
     let account = r.account_id.map_or_else(|| "every account".into(), |a| names.account(a).map_or_else(|| format!("account {a}"), |a| a.email.clone()));
+    let scope = match r.folder_scope {
+        RuleFolderScope::InboxAndCustom => "Inbox & custom folders".into(),
+        RuleFolderScope::Inbox => "Inbox only".into(),
+        RuleFolderScope::Folder { folder_id } => format!("folder {} ({folder_id})", names.folder(folder_id)),
+    };
     let when = if r.conditions.is_empty() {
         "any new message".into()
     } else {
@@ -198,7 +213,7 @@ fn describe(r: &Rule, names: &Names) -> String {
     };
     let then = r.actions.iter().map(|a| action_text(a, names)).collect::<Vec<_>>().join("; ");
     let stop = if r.stop { " Then stop: later rules are skipped." } else { "" };
-    format!("Rule {} \"{}\" ({state}, {account}, added by {})\n  When {when}{except}: {then}.{stop}", r.id, r.name, r.origin)
+    format!("Rule {} \"{}\" ({state}, {account}, {scope}, added by {})\n  When {when}{except}: {then}.{stop}", r.id, r.name, r.origin)
 }
 
 fn list_rules(ctx: &Ctx) -> Result<Out> {
@@ -234,7 +249,7 @@ fn rule_is_auto(names: &Names, account_id: Option<i64>) -> bool {
     }
 }
 
-const ALLOWED_RULE_KEYS: &[&str] = &["name", "accountId", "matchAll", "conditions", "exceptions", "actions", "stop", "enabled"];
+const ALLOWED_RULE_KEYS: &[&str] = &["name", "accountId", "folderScope", "matchAll", "conditions", "exceptions", "actions", "stop", "enabled"];
 
 fn reject_unknown_keys(map: &Map<String, Value>, extra: &[&str]) -> Result<()> {
     for k in map.keys() {
@@ -392,12 +407,16 @@ fn test_rule(ctx: &Ctx, args: Value) -> Result<Out> {
         }
     };
     let names = Names::load(ctx)?;
-    if let Some(acc_id) = folder_id.and_then(|fid| names.folders.iter().find(|f| f.id == fid)).map(|f| f.account_id).or(rule.account_id) {
+    let effective_folder = folder_id.or(match rule.folder_scope {
+        RuleFolderScope::Folder { folder_id } => Some(folder_id),
+        _ => None,
+    });
+    if let Some(acc_id) = effective_folder.and_then(|fid| names.folders.iter().find(|f| f.id == fid)).map(|f| f.account_id).or(rule.account_id) {
         if !names.perms.is_account_allowed(acc_id) {
             bail!("Account {acc_id} is not shared with agents.");
         }
     }
-    if let Some(fid) = folder_id {
+    if let Some(fid) = effective_folder {
         if let Some(f) = names.folders.iter().find(|f| f.id == fid) {
             if !names.perms.is_folder_allowed(f) {
                 bail!("Folder {fid} is not shared with agents.");
@@ -405,9 +424,10 @@ fn test_rule(ctx: &Ctx, args: Value) -> Result<Out> {
         }
     }
     let t = ctx.engine.test_rule(&rule, folder_id)?;
-    let place = match folder_id {
-        Some(f) => names.folder(f),
-        None => "the Inbox".into(),
+    let place = match (folder_id, rule.folder_scope) {
+        (Some(f), _) | (None, RuleFolderScope::Folder { folder_id: f }) => names.folder(f),
+        (None, RuleFolderScope::Inbox) => "the Inbox".into(),
+        (None, RuleFolderScope::InboxAndCustom) => "Inbox and custom folders".into(),
     };
     let mut out = format!("{} of the latest {} messages in {place} match.", t.count, t.scanned);
     if t.without_body > 0 {

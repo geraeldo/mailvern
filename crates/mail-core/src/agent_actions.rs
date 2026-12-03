@@ -540,6 +540,7 @@ mod tests {
             name: "Forward receipts".into(),
             enabled: true,
             account_id: Some(a1),
+            folder_scope: RuleFolderScope::default(),
             match_all: true,
             conditions: vec![RuleCondition { field: RuleField::Subject, op: RuleOp::Contains, value: "receipt".into() }],
             exceptions: vec![],

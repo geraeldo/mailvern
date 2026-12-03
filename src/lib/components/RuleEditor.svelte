@@ -5,7 +5,7 @@
   import Select from "./Select.svelte";
   import Switch from "./Switch.svelte";
   import RecipientField from "./RecipientField.svelte";
-  import { rulesUi, loadRules, FIELDS, OPS, ACTIONS, SNOOZES, isFlag, blankAction, sends, relocates } from "../rules.svelte";
+  import { rulesUi, loadRules, FIELDS, OPS, ACTIONS, SNOOZES, isFlag, blankAction, sends, relocates, ruleScopePlace } from "../rules.svelte";
   import { ui, accountLabel, toast } from "../state.svelte";
 
   let { onsaved, onback }: { onsaved?: () => void; onback?: () => void } = $props();
@@ -30,6 +30,18 @@
       .filter((f) => f.accountId === r.accountId && f.role !== "inbox" && f.role !== "snoozed")
       .map((f) => ({ value: f.id, label: f.name })),
   );
+  const scopeValue = $derived(
+    r.folderScope.type === "folder" ? `folder:${r.folderScope.folderId}` : r.folderScope.type,
+  );
+  const scopeOptions = $derived([
+    { value: "inboxAndCustom", label: "Inbox & custom folders" },
+    { value: "inbox", label: "Inbox only" },
+    ...(r.accountId == null
+      ? []
+      : ui.folders
+          .filter((f) => f.accountId === r.accountId && !f.role)
+          .map((f) => ({ value: `folder:${f.id}`, label: f.name }))),
+  ]);
   const fieldOptions = FIELDS.map((f) => ({ value: f.value, label: f.label }));
 
   /** Actions that can still go next to the others: each once, and one place to put the message. */
@@ -72,7 +84,7 @@
   // newest answer counts. Keep previous preview softly visible while refreshing to avoid layout shift.
   let seq = 0;
   $effect(() => {
-    const snapshot = JSON.stringify(r.conditions) + JSON.stringify(r.exceptions) + r.matchAll + r.accountId;
+    const snapshot = JSON.stringify(r.conditions) + JSON.stringify(r.exceptions) + r.matchAll + r.accountId + JSON.stringify(r.folderScope);
     void snapshot;
     const mine = ++seq;
     testError = null;
@@ -125,8 +137,15 @@
 
   function setAccount(id: number | null) {
     r.accountId = id;
+    if (r.folderScope.type === "folder") r.folderScope = { type: "inboxAndCustom" };
     // A folder belongs to one account: point Move at one of the new account's folders.
     r.actions = r.actions.map((a) => (a.type === "move" ? blankAction("move", id) : a));
+  }
+
+  function setFolderScope(v: string) {
+    if (v === "inbox") r.folderScope = { type: "inbox" };
+    else if (v.startsWith("folder:")) r.folderScope = { type: "folder", folderId: Number(v.slice(7)) };
+    else r.folderScope = { type: "inboxAndCustom" };
   }
 
   const actionsSend = (rule: Rule | null) => JSON.stringify((rule?.actions ?? []).filter(sends));
@@ -205,12 +224,12 @@
     if (!rule) return;
     const t = await api.testRule(rule).catch(() => null);
     const n = t?.count ?? 0;
+    const place = ruleScopePlace(rule.folderScope, rule.accountId);
     if (!n) {
-      toast("Nothing in the Inbox matches");
+      toast(`Nothing in ${place} matches`);
       return;
     }
-    const where = rule.accountId == null ? "your Inboxes" : "the Inbox";
-    if (!(await ask(`Apply “${rule.name}” to ${n} message${n === 1 ? "" : "s"} already in ${where}?`, { title: "Run rule now?", okLabel: "Run" }))) return;
+    if (!(await ask(`Apply “${rule.name}” to ${n} message${n === 1 ? "" : "s"} already in ${place}?`, { title: "Run rule now?", okLabel: "Run" }))) return;
     let includeSending = false;
     if (rule.actions.some(sends)) {
       includeSending = await ask(`Also send for each of them?\n\n${sendingLines(rule)}\n\nAt most 50 an hour. Mailing lists and automatic mail are skipped.`, {
@@ -232,7 +251,7 @@
     busy = false;
   }
 
-  const where = $derived(r.accountId == null ? "your Inboxes" : "the Inbox");
+  const where = $derived(ruleScopePlace(r.folderScope, r.accountId));
   /** "Stop here" only means something when other rules come after. */
   const showStop = $derived(r.stop || rulesUi.rules.some((x) => x.id !== r.id));
 </script>
@@ -258,6 +277,7 @@
     <div class="line">
       <span class="lead">When new mail arrives in</span>
       <Select label="Account" value={r.accountId} options={accountOptions} onchange={setAccount} />
+      <Select label="Folders" value={scopeValue} options={scopeOptions} onchange={setFolderScope} />
       {#if r.conditions.length > 1}
         <span class="lead">and</span>
         <Select
@@ -375,7 +395,7 @@
   <div class="foot">
     {#if r.id}
       <button type="button" class="btn ghost danger" disabled={busy} onclick={remove}>Delete</button>
-      <button type="button" class="btn ghost" disabled={busy || !!blockReason} onclick={runNow}>Run on Inbox now…</button>
+      <button type="button" class="btn ghost" disabled={busy || !!blockReason} onclick={runNow}>{r.folderScope.type === "inbox" ? "Run on Inbox now…" : "Run now…"}</button>
     {/if}
     <span class="grow"></span>
     <button type="button" class="btn" disabled={busy} onclick={() => (onback ? onback() : (rulesUi.draft = null))}>Cancel</button>

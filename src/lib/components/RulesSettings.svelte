@@ -10,7 +10,7 @@
   import { rulesUi, loadRules, conditionsSummary, actionsSummary, openRuleEditor, actionText, sends } from "../rules.svelte";
   import type { RuleStep } from "../ai/rules";
   import { searchReady } from "../ai/config.svelte";
-  import { openSettings, toast, accountById, accountLabel } from "../state.svelte";
+  import { openSettings, toast, accountById, accountLabel, folderById } from "../state.svelte";
 
   let { onback }: { onback?: () => void } = $props();
 
@@ -191,6 +191,11 @@
                       <span class="acc-bar" style:background={acc.color || "var(--muted)"}></span>
                       {accountLabel(acc)}
                     </span>
+                  {/if}
+                  {#if r.folderScope.type === "inbox"}
+                    <span class="badge">Inbox only</span>
+                  {:else if r.folderScope.type === "folder"}
+                    <span class="badge">{folderById(r.folderScope.folderId)?.name ?? "Folder"}</span>
                   {/if}
                   {#if r.needsApproval}
                     <span class="badge warn">Needs approval</span>
