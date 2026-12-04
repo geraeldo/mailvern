@@ -58,6 +58,7 @@
     place-items: center;
     background: rgba(20, 18, 14, 0.22);
     animation: fade 0.1s ease-out;
+    pointer-events: auto;
   }
   .sheet {
     width: min(820px, calc(100vw - 48px));

@@ -58,6 +58,7 @@
     place-items: center;
     background: rgba(20, 18, 14, 0.24);
     animation: fade 0.12s ease-out;
+    pointer-events: auto;
   }
   .sheet {
     display: flex;

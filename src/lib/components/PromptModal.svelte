@@ -76,6 +76,7 @@
     place-items: center;
     background: rgba(20, 18, 14, 0.22);
     animation: fade 0.1s ease-out;
+    pointer-events: auto;
   }
   .box {
     width: min(360px, calc(100vw - 48px));
