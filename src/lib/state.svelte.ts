@@ -995,23 +995,35 @@ export function handleNetworkRecovered(accountId?: number) {
 /** Picks up new or changed messages in the open conversation. */
 export async function refreshThread() {
   const id = ui.selectedId;
-  if (id == null || ui.selectedIds.length > 1) return;
+  if (id == null || ui.selectedIds.length > 1 || ui.detailLoading) return;
   const anchor = ui.detail?.id ?? id;
   try {
     const t = await api.thread(anchor);
     if (t.length) {
+      const removed = ui.thread.filter((m) => !t.some((n) => n.id === m.id)).map((m) => m.id);
       putThread(anchor, t);
       updatePaneThread(anchor, t);
       if (id !== anchor) {
         putThread(id, t);
         updatePaneThread(id, t);
       }
+      if (removed.length) evictMessages(removed);
       if (ui.selectedId === id) {
         ui.thread = t;
         ui.details = cachedDetailsFor(t.map((m) => m.id));
       }
+      return;
     }
-  } catch {}
+  } catch {
+    // Local thread lookup failed: the anchored message was deleted (e.g. a draft was sent or discarded).
+  }
+  if (ui.selectedId !== id) return;
+  evictMessages([anchor]);
+  if (id !== anchor && ui.list.some((m) => m.id === id)) {
+    await openMessage(id);
+  } else {
+    await openMessage(null);
+  }
 }
 
 export function move(delta: number) {

@@ -75,6 +75,12 @@
 
   function threadAffected(): boolean {
     if (pendingRefreshAll || ui.selectedId == null) return ui.selectedId != null;
+    const accounts = new Set(ui.thread.map((m) => m.accountId));
+    if (ui.detail) accounts.add(ui.detail.accountId);
+    for (const fid of pendingFolders) {
+      const f = ui.folders.find((x) => x.id === fid);
+      if (f && accounts.has(f.accountId) && (f.role === "drafts" || f.role === "sent")) return true;
+    }
     for (const m of ui.thread) {
       if (pendingFolders.has(m.folderId) || pendingAccounts.has(m.accountId)) return true;
     }
