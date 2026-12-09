@@ -964,3 +964,217 @@ fn v12_upgrades_to_v13_and_normalizes_fts_multiplication_signs() {
     // Displayed subject in `messages` keeps the original `×` character.
     assert_eq!(hits[0].subject, "Quotation - AQUA × MPL S18");
 }
+
+fn build_mime_with_attachment(mid: &str, to: &str, subject: &str, payload: &[u8], line_len: usize, crlf: bool) -> Vec<u8> {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(payload);
+    let nl = if crlf { "\r\n" } else { "\n" };
+    let mut wrapped = String::new();
+    for chunk in b64.as_bytes().chunks(line_len) {
+        wrapped.push_str(std::str::from_utf8(chunk).unwrap());
+        wrapped.push_str(nl);
+    }
+    let msg = format!(
+        "From: Me <me@example.com>{nl}\
+         To: {to}{nl}\
+         Subject: {subject}{nl}\
+         Message-ID: {mid}{nl}\
+         MIME-Version: 1.0{nl}\
+         Content-Type: multipart/mixed; boundary=\"bnd123\"{nl}\
+         {nl}\
+         --bnd123{nl}\
+         Content-Type: text/plain; charset=utf-8{nl}\
+         {nl}\
+         Please find the deck attached.{nl}\
+         --bnd123{nl}\
+         Content-Type: application/pdf; name=\"deck.pdf\"{nl}\
+         Content-Disposition: attachment; filename=\"deck.pdf\"{nl}\
+         Content-Transfer-Encoding: base64{nl}\
+         {nl}\
+         {wrapped}\
+         --bnd123--{nl}"
+    );
+    msg.into_bytes()
+}
+
+fn count_blob_files(db_path: &Path) -> usize {
+    let root = db_path.with_extension("blobs");
+    let Ok(buckets) = std::fs::read_dir(&root) else { return 0 };
+    let mut n = 0;
+    for b in buckets.flatten() {
+        if let Ok(entries) = std::fs::read_dir(b.path()) {
+            n += entries.flatten().filter(|e| e.path().is_file()).count();
+        }
+    }
+    n
+}
+
+#[test]
+fn content_addressed_blobs_dedup_attachments_losslessly_and_gc() {
+    let path = temp_db();
+    let db = Db::open(&path).unwrap();
+    let acc1 = db.save_account(&account()).unwrap();
+    let mut acc2_cfg = account();
+    acc2_cfg.email = "other@example.com".into();
+    let acc2 = db.save_account(&acc2_cfg).unwrap();
+    let sent1 = db.upsert_folder(acc1, "Sent", "Sent", Some("sent")).unwrap();
+    let sent2 = db.upsert_folder(acc2, "Sent", "Sent", Some("sent")).unwrap();
+
+    // 96 KiB deterministic pseudo-random attachment payload (> 64 KiB threshold).
+    let payload: Vec<u8> = (0..(96 * 1024)).map(|i| ((i * 31 + 17) % 251) as u8).collect();
+    // Same attachment encoded with different base64 line widths & line endings across two accounts.
+    let raw1 = build_mime_with_attachment("<s1@example.com>", "alice@x.io", "Deck 1", &payload, 76, true);
+    let raw2 = build_mime_with_attachment("<s2@example.com>", "bob@y.io", "Deck 2", &payload, 72, false);
+
+    let id1 = db.insert_messages(acc1, sent1, &[mail(1, "<s1@example.com>", None, None, 100)]).unwrap()[0];
+    let id2 = db.insert_messages(acc2, sent2, &[mail(1, "<s2@example.com>", None, None, 200)]).unwrap()[0];
+
+    let info1 = crate::parse::body_info(&raw1);
+    let info2 = crate::parse::body_info(&raw2);
+    db.store_body(sent1, 1, &raw1, &info1).unwrap();
+    db.store_body(sent2, 1, &raw2, &info2).unwrap();
+
+    // Exactly ONE content-addressed blob row and ONE file on disk across both messages & accounts.
+    let blob_rows: i64 = db.r().query_row("SELECT COUNT(*) FROM content_blobs", [], |r| r.get(0)).unwrap();
+    assert_eq!(blob_rows, 1);
+    assert_eq!(count_blob_files(&path), 1);
+
+    // Byte-for-byte lossless reconstruction of both distinct MIME messages.
+    assert_eq!(db.body(id1).unwrap().unwrap(), raw1);
+    assert_eq!(db.body(id2).unwrap().unwrap(), raw2);
+    assert!(db.has_body_for_uid(sent1, 1).unwrap());
+    assert!(db.has_body_for_uid(sent2, 1).unwrap());
+
+    // SQLite raw_blobs stays tiny (dehydrated skeleton only, far smaller than the 96 KiB attachment).
+    let sql_len: i64 = db.r().query_row("SELECT LENGTH(raw) FROM raw_blobs WHERE account_id = ?", [acc1], |r| r.get(0)).unwrap();
+    assert!(sql_len < 4096, "expected dehydrated skeleton < 4 KiB, got {sql_len}");
+
+    // Deleting message 1 keeps the shared blob alive for message 2.
+    db.delete_messages(&[id1]).unwrap();
+    assert_eq!(db.gc_content_blobs().unwrap(), 0);
+    assert_eq!(count_blob_files(&path), 1);
+    assert_eq!(db.body(id2).unwrap().unwrap(), raw2);
+
+    // Corrupting the blob file on disk triggers integrity detection (returns None so IMAP refetches)
+    // and removes the bad file so re-storing repairs it cleanly.
+    let sha: String = db.r().query_row("SELECT sha256 FROM content_blobs LIMIT 1", [], |r| r.get(0)).unwrap();
+    let blob_file = path.with_extension("blobs").join(&sha[..2]).join(&sha);
+    let mut tampered = std::fs::read(&blob_file).unwrap();
+    tampered[0] ^= 0xff;
+    std::fs::write(&blob_file, &tampered).unwrap();
+    assert!(db.body(id2).unwrap().is_none());
+    assert!(!db.has_body_for_uid(sent2, 1).unwrap());
+
+    // Re-storing repairs the blob cleanly.
+    db.store_body(sent2, 1, &raw2, &info2).unwrap();
+    assert_eq!(db.body(id2).unwrap().unwrap(), raw2);
+
+    // Deleting the last referencing message + GC removes both DB metadata and disk file.
+    db.delete_messages(&[id2]).unwrap();
+    assert_eq!(db.gc_content_blobs().unwrap(), 1);
+    let remaining: i64 = db.r().query_row("SELECT COUNT(*) FROM content_blobs", [], |r| r.get(0)).unwrap();
+    assert_eq!(remaining, 0);
+    assert_eq!(count_blob_files(&path), 0);
+}
+
+#[test]
+fn draft_and_sent_local_caching_hydrates_without_imap_redownload() {
+    let path = temp_db();
+    let db = Db::open(&path).unwrap();
+    let acc = db.save_account(&account()).unwrap();
+    let drafts = db.upsert_folder(acc, "Drafts", "Drafts", Some("drafts")).unwrap();
+    let sent = db.upsert_folder(acc, "Sent", "Sent", Some("sent")).unwrap();
+    let all_mail = db.upsert_folder(acc, "[Gmail]/All Mail", "All Mail", Some("all")).unwrap();
+
+    let payload: Vec<u8> = (0..(80 * 1024)).map(|i| ((i * 13 + 5) % 251) as u8).collect();
+    let draft_v1 = build_mime_with_attachment("<d1@example.com>", "alice@x.io", "Draft v1", &payload, 76, true);
+    let draft_v2 = build_mime_with_attachment("<d1@example.com>", "alice@x.io", "Draft v2", &payload, 76, true);
+
+    // Draft save: row exists in Drafts -> stored immediately, no IMAP fetch needed.
+    let d_id1 = db.insert_messages(acc, drafts, &[mail(10, "<d1@example.com>", None, None, 100)]).unwrap()[0];
+    let info_v1 = crate::parse::body_info(&draft_v1);
+    assert!(db.store_or_stash_body_by_message_id(acc, drafts, "<d1@example.com>", &draft_v1, &info_v1, 100).unwrap());
+    assert_eq!(db.body(d_id1).unwrap().unwrap(), draft_v1);
+    assert_eq!(count_blob_files(&path), 1);
+
+    // Draft edit (same Message-ID, new UID): old row deleted, new row gets updated body while reusing the 1 disk blob.
+    db.delete_by_message_id(drafts, "<d1@example.com>").unwrap();
+    let d_id2 = db.insert_messages(acc, drafts, &[mail(11, "<d1@example.com>", None, None, 200)]).unwrap()[0];
+    let info_v2 = crate::parse::body_info(&draft_v2);
+    assert!(db.store_or_stash_body_by_message_id(acc, drafts, "<d1@example.com>", &draft_v2, &info_v2, 200).unwrap());
+    assert_eq!(db.body(d_id2).unwrap().unwrap(), draft_v2);
+    assert_eq!(count_blob_files(&path), 1);
+
+    // Sent mail: stashed right after SMTP before Sent/All Mail headers sync.
+    let sent_raw = build_mime_with_attachment("<sent1@example.com>", "alice@x.io", "Final Deck", &payload, 76, true);
+    let sent_info = crate::parse::body_info(&sent_raw);
+    db.stash_raw_body(acc, "<sent1@example.com>", &sent_raw, &sent_info, 300).unwrap();
+    // GC must NOT remove a content blob still referenced by `moved_body_refs`.
+    db.delete_messages(&[d_id2]).unwrap();
+    assert_eq!(db.gc_content_blobs().unwrap(), 0);
+    assert_eq!(count_blob_files(&path), 1);
+
+    // When Sent sync inserts headers, copy_existing_bodies_for_folder hydrates locally (including attachment_names).
+    let s_id = db.insert_messages(acc, sent, &[mail(20, "<sent1@example.com>", None, None, 300)]).unwrap()[0];
+    assert_eq!(db.copy_existing_bodies_for_folder(acc, sent).unwrap(), 1);
+    assert!(db.has_body_by_message_id(sent, "<sent1@example.com>").unwrap());
+    assert_eq!(db.body(s_id).unwrap().unwrap(), sent_raw);
+    let att_names: String = db.r().query_row("SELECT attachment_names FROM messages WHERE id = ?", [s_id], |r| r.get(0)).unwrap();
+    assert!(att_names.contains("deck.pdf"), "{att_names}");
+
+    // Gmail All Mail copy hydrates via cross-folder sharing with zero duplication.
+    let a_id = db.insert_messages(acc, all_mail, &[mail(99, "<sent1@example.com>", None, None, 300)]).unwrap()[0];
+    assert_eq!(db.copy_existing_bodies_for_folder(acc, all_mail).unwrap(), 1);
+    assert_eq!(db.body(a_id).unwrap().unwrap(), sent_raw);
+    assert_eq!(count_blob_files(&path), 1);
+
+    // Pruning respects content-addressed blob size and GCs the backing file once evicted.
+    assert!(db.prune_old_bodies(acc, 1024).unwrap() >= 1);
+    assert!(db.body(s_id).unwrap().is_none());
+    assert!(db.body(a_id).unwrap().is_none());
+    assert_eq!(count_blob_files(&path), 0);
+}
+
+#[test]
+fn v13_upgrades_to_v14_and_preserves_existing_bodies() {
+    let path = temp_db();
+    {
+        let mut conn = Connection::open(&path).unwrap();
+        migrate_with(&mut conn, &path, &MIGRATIONS[..13]).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS moved_bodies (
+               account_id INTEGER NOT NULL,
+               message_id TEXT NOT NULL,
+               raw BLOB NOT NULL,
+               snippet TEXT NOT NULL DEFAULT '',
+               search_text TEXT NOT NULL DEFAULT '',
+               has_attachments INTEGER NOT NULL DEFAULT 0,
+               created_at INTEGER NOT NULL,
+               PRIMARY KEY (account_id, message_id)
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts (name, email, imap_host, imap_port, smtp_host, smtp_port) VALUES ('Me', 'me@x.com', 'i', 993, 's', 465)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO folders (account_id, path, name, role, uidvalidity, synced) VALUES (1, 'INBOX', 'Inbox', 'inbox', 1, 1)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO messages (account_id, folder_id, uid, message_id, subject, from_name, from_addr, date, sort_date, has_body)
+             VALUES (1, 1, 1, '<legacy@x.com>', 'Legacy', 'Alice', 'a@x.com', 100, 100, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO bodies (message_id, raw) VALUES (1, ?)", [b"Subject: Legacy\r\n\r\nHello".as_slice()]).unwrap();
+    }
+    let db = Db::open(&path).unwrap();
+    assert_eq!(version(&path), SCHEMA_VERSION);
+    assert_eq!(db.body(1).unwrap().unwrap(), b"Subject: Legacy\r\n\r\nHello");
+    // New tables and refreshed moved_bodies column exist.
+    let cb_count: i64 = db.r().query_row("SELECT COUNT(*) FROM content_blobs", [], |r| r.get(0)).unwrap();
+    assert_eq!(cb_count, 0);
+    let mb_att: i64 = db.r().query_row("SELECT COUNT(attachment_names) FROM moved_bodies", [], |r| r.get(0)).unwrap();
+    assert_eq!(mb_att, 0);
+}

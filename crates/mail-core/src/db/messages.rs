@@ -1,49 +1,13 @@
+use super::blobs::{compress_raw, BlobStore, BLOB_MAGIC, ZLIB_MAGIC};
 use super::search::{fts_query, like_any, normalize_fts};
 use super::{row_to_summary, scope_sql, BodyInfo, Db, NewMessage, SummaryDetailRow, SUMMARY_COLS, SUMMARY_LEN};
 use crate::model::*;
 use anyhow::{anyhow, Result};
-use flate2::read::ZlibDecoder;
-use flate2::write::ZlibEncoder;
-use flate2::Compression;
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::collections::{HashMap, HashSet};
 
-/// Magic header for zlib-compressed raw RFC 822 blobs stored in SQLite.
-/// Valid RFC 822 headers are ASCII and never start with a NUL byte, so legacy
-/// uncompressed blobs decode transparently without migration downtime.
-const ZLIB_MAGIC: &[u8; 4] = b"\x00MVZ";
-
-pub(super) fn compress_raw(raw: &[u8]) -> Vec<u8> {
-    if raw.len() < 512 {
-        return raw.to_vec();
-    }
-    let mut enc = ZlibEncoder::new(Vec::with_capacity(raw.len() / 3 + 16), Compression::fast());
-    if enc.write_all(raw).is_err() {
-        return raw.to_vec();
-    }
-    let Ok(compressed) = enc.finish() else {
-        return raw.to_vec();
-    };
-    if compressed.len() + ZLIB_MAGIC.len() < raw.len() {
-        let mut out = Vec::with_capacity(ZLIB_MAGIC.len() + compressed.len());
-        out.extend_from_slice(ZLIB_MAGIC);
-        out.extend_from_slice(&compressed);
-        out
-    } else {
-        raw.to_vec()
-    }
-}
-
-pub(super) fn decompress_raw(stored: &[u8]) -> Vec<u8> {
-    if let Some(payload) = stored.strip_prefix(ZLIB_MAGIC) {
-        let mut dec = ZlibDecoder::new(payload);
-        let mut out = Vec::with_capacity(payload.len().saturating_mul(3));
-        if dec.read_to_end(&mut out).is_ok() {
-            return out;
-        }
-    }
-    stored.to_vec()
+fn now_secs() -> i64 {
+    chrono::Utc::now().timestamp()
 }
 
 
@@ -439,27 +403,117 @@ impl Db {
         Ok(rows)
     }
 
-    fn upsert_blob_in_tx(tx: &rusqlite::Transaction<'_>, account_id: i64, msg_id: i64, message_id: Option<&str>, compressed: &[u8]) -> rusqlite::Result<()> {
+    fn register_content_blobs_in_tx(tx: &rusqlite::Transaction<'_>, blobs: &[(String, u64)], now: i64) -> rusqlite::Result<()> {
+        if blobs.is_empty() {
+            return Ok(());
+        }
+        let mut ins = tx.prepare_cached("INSERT OR IGNORE INTO content_blobs (sha256, size, created_at) VALUES (?1, ?2, ?3)")?;
+        for (sha, size) in blobs {
+            ins.execute(params![sha, *size as i64, now])?;
+        }
+        Ok(())
+    }
+
+    fn upsert_blob_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        account_id: i64,
+        msg_id: i64,
+        message_id: Option<&str>,
+        stored: &[u8],
+        blobs: &[(String, u64)],
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        Self::register_content_blobs_in_tx(tx, blobs, now)?;
         if let Some(mid) = message_id.filter(|s| !s.is_empty()) {
             tx.prepare_cached(
                 "INSERT INTO raw_blobs (account_id, message_id, raw) VALUES (?1, ?2, ?3)
                  ON CONFLICT(account_id, message_id) DO UPDATE SET raw = excluded.raw",
             )?
-            .execute(params![account_id, mid, compressed])?;
+            .execute(params![account_id, mid, stored])?;
             let blob_id: i64 = tx
                 .prepare_cached("SELECT id FROM raw_blobs WHERE account_id = ?1 AND message_id = ?2")?
                 .query_row(params![account_id, mid], |r| r.get(0))?;
+            tx.prepare_cached("DELETE FROM raw_blob_refs WHERE raw_blob_id = ?1")?.execute([blob_id])?;
+            if !blobs.is_empty() {
+                let mut add_ref = tx.prepare_cached("INSERT OR IGNORE INTO raw_blob_refs (raw_blob_id, sha256) VALUES (?1, ?2)")?;
+                for (sha, _) in blobs {
+                    add_ref.execute(params![blob_id, sha])?;
+                }
+            }
             tx.prepare_cached("INSERT OR REPLACE INTO bodies (message_id, raw, blob_id) VALUES (?1, X'', ?2)")?
                 .execute(params![msg_id, blob_id])?;
+            tx.prepare_cached("DELETE FROM direct_body_refs WHERE message_id = ?1")?.execute([msg_id])?;
         } else {
             tx.prepare_cached("INSERT OR REPLACE INTO bodies (message_id, raw, blob_id) VALUES (?1, ?2, NULL)")?
-                .execute(params![msg_id, compressed])?;
+                .execute(params![msg_id, stored])?;
+            tx.prepare_cached("DELETE FROM direct_body_refs WHERE message_id = ?1")?.execute([msg_id])?;
+            if !blobs.is_empty() {
+                let mut add_ref = tx.prepare_cached("INSERT OR IGNORE INTO direct_body_refs (message_id, sha256) VALUES (?1, ?2)")?;
+                for (sha, _) in blobs {
+                    add_ref.execute(params![msg_id, sha])?;
+                }
+            }
         }
         Ok(())
     }
 
+    fn stash_encoded_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        account_id: i64,
+        message_id: &str,
+        stored: &[u8],
+        blobs: &[(String, u64)],
+        info: &BodyInfo,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        Self::register_content_blobs_in_tx(tx, blobs, now)?;
+        tx.prepare_cached(
+            "INSERT OR REPLACE INTO moved_bodies (account_id, message_id, raw, snippet, search_text, has_attachments, attachment_names, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )?
+        .execute(params![
+            account_id,
+            message_id,
+            stored,
+            info.snippet,
+            info.search_text,
+            info.has_attachments,
+            info.attachment_names,
+            now
+        ])?;
+        tx.prepare_cached("DELETE FROM moved_body_refs WHERE account_id = ? AND message_id = ?")?
+            .execute(params![account_id, message_id])?;
+        if !blobs.is_empty() {
+            let mut add_ref =
+                tx.prepare_cached("INSERT OR IGNORE INTO moved_body_refs (account_id, message_id, sha256) VALUES (?, ?, ?)")?;
+            for (sha, _) in blobs {
+                add_ref.execute(params![account_id, message_id, sha])?;
+            }
+        }
+        Self::prune_moved_stash_in_tx(tx, now)?;
+        Ok(())
+    }
+
+    fn prune_moved_stash_in_tx(tx: &rusqlite::Transaction<'_>, now: i64) -> rusqlite::Result<()> {
+        tx.execute("DELETE FROM moved_bodies WHERE created_at < ?", [now - 3600])?;
+        tx.execute(
+            "DELETE FROM moved_bodies WHERE rowid NOT IN (SELECT rowid FROM moved_bodies ORDER BY created_at DESC LIMIT 200)",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM moved_body_refs
+             WHERE NOT EXISTS (
+               SELECT 1 FROM moved_bodies mb
+               WHERE mb.account_id = moved_body_refs.account_id AND mb.message_id = moved_body_refs.message_id
+             )",
+            [],
+        )?;
+        Ok(())
+    }
+
     pub fn store_body(&self, folder_id: i64, uid: u32, raw: &[u8], info: &BodyInfo) -> Result<()> {
-        let compressed = compress_raw(raw);
+        let encoded = self.blobs.encode_raw(raw)?;
+        let now = now_secs();
         let mut c = self.c();
         let tx = c.transaction()?;
         let row: Option<(i64, i64, Option<String>)> = tx
@@ -467,12 +521,62 @@ impl Db {
             .query_row(params![folder_id, uid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()?;
         if let Some((id, account_id, message_id)) = row {
-            Self::upsert_blob_in_tx(&tx, account_id, id, message_id.as_deref(), &compressed)?;
+            Self::upsert_blob_in_tx(&tx, account_id, id, message_id.as_deref(), &encoded.stored, &encoded.blobs, now)?;
             tx.prepare_cached("UPDATE messages SET has_body = 1, snippet = ?, has_attachments = ?, attachment_names = ? WHERE id = ?")?
                 .execute(params![info.snippet, info.has_attachments, info.attachment_names, id])?;
             tx.prepare_cached("UPDATE messages_fts SET body = ? WHERE rowid = ?")?
                 .execute(params![normalize_fts(&info.search_text), id])?;
         }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Stores a locally constructed message body (e.g. a saved draft or sent email) directly
+    /// onto the matching row in `folder_id` by `Message-ID`. If the row hasn't synced into
+    /// `folder_id` yet, stashes the encoded body in `moved_bodies` so the next sync hydrates it
+    /// without re-downloading over IMAP. Returns `true` if a row in `folder_id` was updated now.
+    pub fn store_or_stash_body_by_message_id(
+        &self,
+        account_id: i64,
+        folder_id: i64,
+        message_id: &str,
+        raw: &[u8],
+        info: &BodyInfo,
+        now: i64,
+    ) -> Result<bool> {
+        let encoded = self.blobs.encode_raw(raw)?;
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let row: Option<i64> = tx
+            .prepare_cached("SELECT id FROM messages WHERE folder_id = ? AND message_id = ? ORDER BY id DESC LIMIT 1")?
+            .query_row(params![folder_id, message_id], |r| r.get(0))
+            .optional()?;
+        let stored_now = if let Some(id) = row {
+            Self::upsert_blob_in_tx(&tx, account_id, id, Some(message_id), &encoded.stored, &encoded.blobs, now)?;
+            tx.prepare_cached("UPDATE messages SET has_body = 1, snippet = ?, has_attachments = ?, attachment_names = ? WHERE id = ?")?
+                .execute(params![info.snippet, info.has_attachments, info.attachment_names, id])?;
+            tx.prepare_cached("UPDATE messages_fts SET body = ? WHERE rowid = ?")?
+                .execute(params![normalize_fts(&info.search_text), id])?;
+            tx.prepare_cached("DELETE FROM moved_bodies WHERE account_id = ? AND message_id = ?")?
+                .execute(params![account_id, message_id])?;
+            tx.prepare_cached("DELETE FROM moved_body_refs WHERE account_id = ? AND message_id = ?")?
+                .execute(params![account_id, message_id])?;
+            true
+        } else {
+            Self::stash_encoded_in_tx(&tx, account_id, message_id, &encoded.stored, &encoded.blobs, info, now)?;
+            false
+        };
+        tx.commit()?;
+        Ok(stored_now)
+    }
+
+    /// Stashes a locally built raw RFC 822 message (e.g. right after SMTP delivery) so any
+    /// subsequent Sent/All Mail sync hydrates it locally instead of re-downloading over IMAP.
+    pub fn stash_raw_body(&self, account_id: i64, message_id: &str, raw: &[u8], info: &BodyInfo, now: i64) -> Result<()> {
+        let encoded = self.blobs.encode_raw(raw)?;
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        Self::stash_encoded_in_tx(&tx, account_id, message_id, &encoded.stored, &encoded.blobs, info, now)?;
         tx.commit()?;
         Ok(())
     }
@@ -484,14 +588,13 @@ impl Db {
         if items.is_empty() {
             return Ok(0);
         }
-        // Compress outside the SQLite write lock so UI queries aren't delayed.
-        let prepared: Vec<(u32, Option<Vec<u8>>, &BodyInfo)> = items
-            .iter()
-            .map(|(uid, raw, info)| {
-                let comp = if info.has_attachments { None } else { Some(compress_raw(raw)) };
-                (*uid, comp, info)
-            })
-            .collect();
+        // Encode/compress outside the SQLite write lock so UI queries aren't delayed.
+        let mut prepared = Vec::with_capacity(items.len());
+        for (uid, raw, info) in items {
+            let encoded = if info.has_attachments { None } else { Some(self.blobs.encode_raw(raw)?) };
+            prepared.push((*uid, encoded, info));
+        }
+        let now = now_secs();
         let mut c = self.c();
         let tx = c.transaction()?;
         let mut stored = 0;
@@ -500,16 +603,16 @@ impl Db {
             let mut upd_msg = tx.prepare_cached("UPDATE messages SET has_body = 1, snippet = ?, has_attachments = 0 WHERE id = ?")?;
             let mut mark_att = tx.prepare_cached("UPDATE messages SET has_attachments = 1, attachment_names = ? WHERE id = ?")?;
             let mut upd_fts = tx.prepare_cached("UPDATE messages_fts SET body = ? WHERE rowid = ?")?;
-            for (uid, comp, info) in prepared {
+            for (uid, enc, info) in prepared {
                 let row: Option<(i64, i64, Option<String>)> = find_id
                     .query_row(params![folder_id, uid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                     .optional()?;
                 if let Some((id, account_id, message_id)) = row {
-                    let Some(compressed) = comp else {
+                    let Some(encoded) = enc else {
                         mark_att.execute(params![info.attachment_names, id])?;
                         continue;
                     };
-                    Self::upsert_blob_in_tx(&tx, account_id, id, message_id.as_deref(), &compressed)?;
+                    Self::upsert_blob_in_tx(&tx, account_id, id, message_id.as_deref(), &encoded.stored, &encoded.blobs, now)?;
                     upd_msg.execute(params![info.snippet, id])?;
                     upd_fts.execute(params![normalize_fts(&info.search_text), id])?;
                     stored += 1;
@@ -531,7 +634,7 @@ impl Db {
         {
             let mut sel = tx.prepare_cached(
                 "SELECT m.account_id, m.message_id, CASE WHEN b.blob_id IS NOT NULL THEN rb.raw ELSE b.raw END,
-                        m.snippet, COALESCE(f.body, ''), m.has_attachments
+                        m.snippet, COALESCE(f.body, ''), m.has_attachments, m.attachment_names
                  FROM messages m
                  JOIN bodies b ON b.message_id = m.id
                  LEFT JOIN raw_blobs rb ON rb.id = b.blob_id
@@ -539,23 +642,46 @@ impl Db {
                  WHERE m.id = ? AND m.message_id IS NOT NULL AND m.has_body = 1",
             )?;
             let mut ins = tx.prepare_cached(
-                "INSERT OR REPLACE INTO moved_bodies (account_id, message_id, raw, snippet, search_text, has_attachments, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO moved_bodies (account_id, message_id, raw, snippet, search_text, has_attachments, attachment_names, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             )?;
+            let mut del_refs = tx.prepare_cached("DELETE FROM moved_body_refs WHERE account_id = ? AND message_id = ?")?;
+            let mut ins_ref = tx.prepare_cached("INSERT OR IGNORE INTO moved_body_refs (account_id, message_id, sha256) VALUES (?, ?, ?)")?;
             for &id in ids {
-                let row: Option<(i64, String, Vec<u8>, String, String, bool)> = sel
-                    .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+                struct MovedRow {
+                    acc: i64,
+                    mid: String,
+                    raw: Vec<u8>,
+                    snippet: String,
+                    search_text: String,
+                    has_att: bool,
+                    att_names: String,
+                }
+                let row = sel
+                    .query_row([id], |r| {
+                        Ok(MovedRow {
+                            acc: r.get(0)?,
+                            mid: r.get(1)?,
+                            raw: r.get(2)?,
+                            snippet: r.get(3)?,
+                            search_text: r.get(4)?,
+                            has_att: r.get(5)?,
+                            att_names: r.get(6)?,
+                        })
+                    })
                     .optional()?;
-                if let Some((acc, mid, raw, snippet, search_text, has_att)) = row {
-                    ins.execute(params![acc, mid, raw, snippet, search_text, has_att, now])?;
+                if let Some(MovedRow { acc, mid, raw, snippet, search_text, has_att, att_names }) = row {
+                    let refs = BlobStore::extract_refs(&raw);
+                    Self::register_content_blobs_in_tx(&tx, &refs, now)?;
+                    ins.execute(params![acc, &mid, raw, snippet, search_text, has_att, att_names, now])?;
+                    del_refs.execute(params![acc, &mid])?;
+                    for (sha, _) in &refs {
+                        ins_ref.execute(params![acc, &mid, sha])?;
+                    }
                 }
             }
             // Keep the stash small and short-lived.
-            tx.execute("DELETE FROM moved_bodies WHERE created_at < ?", [now - 3600])?;
-            tx.execute(
-                "DELETE FROM moved_bodies WHERE rowid NOT IN (SELECT rowid FROM moved_bodies ORDER BY created_at DESC LIMIT 200)",
-                [],
-            )?;
+            Self::prune_moved_stash_in_tx(&tx, now)?;
         }
         tx.commit()?;
         Ok(())
@@ -565,6 +691,7 @@ impl Db {
     /// folder in the same account that already holds the same `Message-ID` (e.g., Gmail labels).
     /// Shares the compressed `raw_blobs` row (zero blob duplication across folders).
     pub fn copy_existing_bodies_for_folder(&self, account_id: i64, folder_id: i64) -> Result<usize> {
+        let now = now_secs();
         let mut c = self.c();
         let tx = c.transaction()?;
         let mut hydrated = 0;
@@ -575,11 +702,12 @@ impl Db {
                 .collect::<rusqlite::Result<_>>()?;
             if !candidates.is_empty() {
                 let mut from_stash = tx.prepare_cached(
-                    "SELECT raw, snippet, search_text, has_attachments FROM moved_bodies WHERE account_id = ? AND message_id = ?",
+                    "SELECT raw, snippet, search_text, has_attachments, attachment_names FROM moved_bodies WHERE account_id = ? AND message_id = ?",
                 )?;
                 let mut del_stash = tx.prepare_cached("DELETE FROM moved_bodies WHERE account_id = ? AND message_id = ?")?;
+                let mut del_stash_refs = tx.prepare_cached("DELETE FROM moved_body_refs WHERE account_id = ? AND message_id = ?")?;
                 let mut from_other = tx.prepare_cached(
-                    "SELECT b.blob_id, b.raw, m.snippet, COALESCE(f.body, ''), m.has_attachments
+                    "SELECT b.blob_id, b.raw, m.snippet, COALESCE(f.body, ''), m.has_attachments, m.attachment_names
                      FROM messages m
                      JOIN bodies b ON b.message_id = m.id
                      LEFT JOIN messages_fts f ON f.rowid = m.id
@@ -587,34 +715,64 @@ impl Db {
                      LIMIT 1",
                 )?;
                 let mut link_blob = tx.prepare_cached("INSERT OR REPLACE INTO bodies (message_id, raw, blob_id) VALUES (?, X'', ?)")?;
-                let mut upd_msg = tx.prepare_cached("UPDATE messages SET has_body = 1, snippet = ?, has_attachments = ? WHERE id = ?")?;
+                let mut upd_msg = tx.prepare_cached(
+                    "UPDATE messages SET has_body = 1, snippet = ?, has_attachments = ?, attachment_names = ? WHERE id = ?",
+                )?;
                 let mut upd_fts = tx.prepare_cached("UPDATE messages_fts SET body = ? WHERE rowid = ?")?;
 
                 for (id, mid) in candidates {
-                    let stashed: Option<(Vec<u8>, String, String, bool)> = from_stash
-                        .query_row(params![account_id, &mid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    let stashed: Option<(Vec<u8>, String, String, bool, String)> = from_stash
+                        .query_row(params![account_id, &mid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
                         .optional()?;
-                    if let Some((stored_raw, snippet, search_text, has_att)) = stashed {
+                    if let Some((stored_raw, snippet, search_text, has_att, att_names)) = stashed {
+                        let blob_bytes = if stored_raw.starts_with(BLOB_MAGIC) || stored_raw.starts_with(ZLIB_MAGIC) {
+                            stored_raw
+                        } else {
+                            compress_raw(&stored_raw)
+                        };
+                        let refs = BlobStore::extract_refs(&blob_bytes);
+                        Self::upsert_blob_in_tx(&tx, account_id, id, Some(&mid), &blob_bytes, &refs, now)?;
                         del_stash.execute(params![account_id, &mid])?;
-                        let blob_bytes = if stored_raw.starts_with(ZLIB_MAGIC) { stored_raw } else { compress_raw(&stored_raw) };
-                        Self::upsert_blob_in_tx(&tx, account_id, id, Some(&mid), &blob_bytes)?;
-                        upd_msg.execute(params![snippet, has_att, id])?;
+                        del_stash_refs.execute(params![account_id, &mid])?;
+                        upd_msg.execute(params![snippet, has_att, att_names, id])?;
                         upd_fts.execute(params![normalize_fts(&search_text), id])?;
                         hydrated += 1;
                         continue;
                     }
-                    let other: Option<(Option<i64>, Vec<u8>, String, String, bool)> = from_other
-                        .query_row(params![account_id, &mid, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                    struct OtherBodyRow {
+                        blob_id: Option<i64>,
+                        legacy_raw: Vec<u8>,
+                        snippet: String,
+                        search_text: String,
+                        has_att: bool,
+                        att_names: String,
+                    }
+                    let other = from_other
+                        .query_row(params![account_id, &mid, id], |r| {
+                            Ok(OtherBodyRow {
+                                blob_id: r.get(0)?,
+                                legacy_raw: r.get(1)?,
+                                snippet: r.get(2)?,
+                                search_text: r.get(3)?,
+                                has_att: r.get(4)?,
+                                att_names: r.get(5)?,
+                            })
+                        })
                         .optional()?;
-                    if let Some((blob_id, legacy_raw, snippet, search_text, has_att)) = other {
+                    if let Some(OtherBodyRow { blob_id, legacy_raw, snippet, search_text, has_att, att_names }) = other {
                         if let Some(bid) = blob_id {
-                            // Zero-copy share of the deduplicated compressed blob!
+                            // Zero-copy share of the deduplicated blob row!
                             link_blob.execute(params![id, bid])?;
                         } else {
-                            let blob_bytes = if legacy_raw.starts_with(ZLIB_MAGIC) { legacy_raw } else { compress_raw(&legacy_raw) };
-                            Self::upsert_blob_in_tx(&tx, account_id, id, Some(&mid), &blob_bytes)?;
+                            let blob_bytes = if legacy_raw.starts_with(BLOB_MAGIC) || legacy_raw.starts_with(ZLIB_MAGIC) {
+                                legacy_raw
+                            } else {
+                                compress_raw(&legacy_raw)
+                            };
+                            let refs = BlobStore::extract_refs(&blob_bytes);
+                            Self::upsert_blob_in_tx(&tx, account_id, id, Some(&mid), &blob_bytes, &refs, now)?;
                         }
-                        upd_msg.execute(params![snippet, has_att, id])?;
+                        upd_msg.execute(params![snippet, has_att, att_names, id])?;
                         upd_fts.execute(params![normalize_fts(&search_text), id])?;
                         hydrated += 1;
                     }
@@ -625,7 +783,50 @@ impl Db {
         Ok(hydrated)
     }
 
-    /// Evicts oldest cached raw bodies for `account_id` when total stored body size exceeds `max_bytes`.
+    /// Removes orphaned `raw_blobs` and unreferenced `content_blobs` rows and unlinks their
+    /// backing files from `mailvern.blobs/`. Returns how many content-addressed blob files were GC'd.
+    pub fn gc_content_blobs(&self) -> Result<usize> {
+        let orphan_shas: Vec<String> = {
+            let mut c = self.c();
+            let tx = c.transaction()?;
+            tx.execute(
+                "DELETE FROM raw_blobs WHERE id NOT IN (SELECT blob_id FROM bodies WHERE blob_id IS NOT NULL)",
+                [],
+            )?;
+            tx.execute(
+                "DELETE FROM moved_body_refs
+                 WHERE NOT EXISTS (
+                   SELECT 1 FROM moved_bodies mb
+                   WHERE mb.account_id = moved_body_refs.account_id AND mb.message_id = moved_body_refs.message_id
+                 )",
+                [],
+            )?;
+            let shas: Vec<String> = tx
+                .prepare(
+                    "SELECT sha256 FROM content_blobs
+                     WHERE sha256 NOT IN (SELECT sha256 FROM raw_blob_refs)
+                       AND sha256 NOT IN (SELECT sha256 FROM direct_body_refs)
+                       AND sha256 NOT IN (SELECT sha256 FROM moved_body_refs)",
+                )?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            if !shas.is_empty() {
+                let mut del = tx.prepare_cached("DELETE FROM content_blobs WHERE sha256 = ?")?;
+                for sha in &shas {
+                    del.execute([sha])?;
+                }
+            }
+            tx.commit()?;
+            shas
+        };
+        for sha in &orphan_shas {
+            self.blobs.remove(sha);
+        }
+        Ok(orphan_shas.len())
+    }
+
+    /// Evicts oldest cached raw bodies for `account_id` when total stored body size (inline SQLite
+    /// blobs + deduplicated content-addressed disk blobs) exceeds `max_bytes`.
     /// Marks evicted rows `has_body = 2` (NOT `0`) so background prefetch never re-downloads them,
     /// while preserving snippets and FTS body text and keeping on-demand opening working.
     pub fn prune_old_bodies(&self, account_id: i64, max_bytes: i64) -> Result<usize> {
@@ -639,65 +840,121 @@ impl Db {
                     "SELECT COALESCE(SUM(LENGTH(b.raw)), 0) FROM bodies b JOIN messages m ON m.id = b.message_id WHERE m.account_id = ? AND b.blob_id IS NULL",
                 )?
                 .query_row([account_id], |row| row.get(0))?;
-            shared + direct
+            let external: i64 = r
+                .prepare_cached(
+                    "SELECT COALESCE(SUM(cb.size), 0)
+                     FROM content_blobs cb
+                     WHERE cb.sha256 IN (
+                       SELECT r.sha256 FROM raw_blob_refs r JOIN raw_blobs rb ON rb.id = r.raw_blob_id WHERE rb.account_id = ?1
+                       UNION
+                       SELECT d.sha256 FROM direct_body_refs d JOIN messages m ON m.id = d.message_id WHERE m.account_id = ?1
+                     )",
+                )?
+                .query_row([account_id], |row| row.get(0))?;
+            shared + direct + external
         };
         if total <= max_bytes {
-            // Still GC any orphaned raw_blobs left behind by message deletes.
-            let c = self.c();
-            let _ = c.execute(
-                "DELETE FROM raw_blobs WHERE account_id = ? AND id NOT IN (SELECT blob_id FROM bodies WHERE blob_id IS NOT NULL)",
-                [account_id],
-            );
+            // Still GC any orphaned raw_blobs and content_blobs left behind by message deletes.
+            let _ = self.gc_content_blobs();
             return Ok(0);
         }
         let target = (max_bytes * 8) / 10;
         let mut to_drop = total - target;
-        let mut c = self.c();
-        let tx = c.transaction()?;
         let mut evicted = 0;
         {
-            let candidates: Vec<(i64, Option<i64>, i64)> = tx
-                .prepare_cached(
-                    "SELECT m.id, b.blob_id, CASE WHEN b.blob_id IS NOT NULL THEN LENGTH(rb.raw) ELSE LENGTH(b.raw) END
-                     FROM bodies b
-                     JOIN messages m ON m.id = b.message_id
-                     JOIN folders f ON f.id = m.folder_id
-                     LEFT JOIN raw_blobs rb ON rb.id = b.blob_id
-                     WHERE m.account_id = ?
-                     ORDER BY (f.role IS 'inbox') ASC, m.date ASC, m.id ASC",
-                )?
-                .query_map([account_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            let mut del_body = tx.prepare_cached("DELETE FROM bodies WHERE message_id = ?")?;
-            let mut del_blob_bodies = tx.prepare_cached("DELETE FROM bodies WHERE blob_id = ?")?;
-            let mut mark_evicted = tx.prepare_cached("UPDATE messages SET has_body = 2 WHERE id = ?")?;
-            let mut mark_blob_evicted = tx.prepare_cached(
-                "UPDATE messages SET has_body = 2 WHERE id IN (SELECT message_id FROM bodies WHERE blob_id = ?)",
-            )?;
-            let mut dropped_blobs = std::collections::HashSet::new();
-            for (id, blob_id, sz) in candidates {
-                if to_drop <= 0 {
-                    break;
-                }
-                if let Some(bid) = blob_id {
-                    if !dropped_blobs.insert(bid) {
-                        continue;
+            let mut c = self.c();
+            let tx = c.transaction()?;
+            {
+                let candidates: Vec<(i64, Option<i64>, i64)> = tx
+                    .prepare_cached(
+                        "SELECT m.id, b.blob_id, CASE WHEN b.blob_id IS NOT NULL THEN LENGTH(rb.raw) ELSE LENGTH(b.raw) END
+                         FROM bodies b
+                         JOIN messages m ON m.id = b.message_id
+                         JOIN folders f ON f.id = m.folder_id
+                         LEFT JOIN raw_blobs rb ON rb.id = b.blob_id
+                         WHERE m.account_id = ?
+                         ORDER BY (f.role IS 'inbox') ASC, m.date ASC, m.id ASC",
+                    )?
+                    .query_map([account_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+
+                // Track how many blobs in this account reference each content_blob so we only
+                // credit a shared content blob's bytes toward `to_drop` when its last ref drops.
+                let mut ref_counts: HashMap<String, usize> = HashMap::new();
+                let mut blob_sizes: HashMap<String, i64> = HashMap::new();
+                let mut raw_blob_shas: HashMap<i64, Vec<String>> = HashMap::new();
+                let mut direct_shas: HashMap<i64, Vec<String>> = HashMap::new();
+                {
+                    let mut st = tx.prepare(
+                        "SELECT r.raw_blob_id, r.sha256, cb.size
+                         FROM raw_blob_refs r
+                         JOIN raw_blobs rb ON rb.id = r.raw_blob_id
+                         JOIN content_blobs cb ON cb.sha256 = r.sha256
+                         WHERE rb.account_id = ?",
+                    )?;
+                    for row in st.query_map([account_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))? {
+                        let (rb_id, sha, sz) = row?;
+                        *ref_counts.entry(sha.clone()).or_default() += 1;
+                        blob_sizes.insert(sha.clone(), sz);
+                        raw_blob_shas.entry(rb_id).or_default().push(sha);
                     }
-                    mark_blob_evicted.execute([bid])?;
-                    del_blob_bodies.execute([bid])?;
-                } else {
-                    del_body.execute([id])?;
-                    mark_evicted.execute([id])?;
                 }
-                to_drop -= sz;
-                evicted += 1;
+                {
+                    let mut st = tx.prepare(
+                        "SELECT d.message_id, d.sha256, cb.size
+                         FROM direct_body_refs d
+                         JOIN messages m ON m.id = d.message_id
+                         JOIN content_blobs cb ON cb.sha256 = d.sha256
+                         WHERE m.account_id = ?",
+                    )?;
+                    for row in st.query_map([account_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))? {
+                        let (mid, sha, sz) = row?;
+                        *ref_counts.entry(sha.clone()).or_default() += 1;
+                        blob_sizes.insert(sha.clone(), sz);
+                        direct_shas.entry(mid).or_default().push(sha);
+                    }
+                }
+
+                let mut del_body = tx.prepare_cached("DELETE FROM bodies WHERE message_id = ?")?;
+                let mut del_blob_bodies = tx.prepare_cached("DELETE FROM bodies WHERE blob_id = ?")?;
+                let mut mark_evicted = tx.prepare_cached("UPDATE messages SET has_body = 2 WHERE id = ?")?;
+                let mut mark_blob_evicted = tx.prepare_cached(
+                    "UPDATE messages SET has_body = 2 WHERE id IN (SELECT message_id FROM bodies WHERE blob_id = ?)",
+                )?;
+                let mut dropped_blobs = HashSet::new();
+                for (id, blob_id, sz) in candidates {
+                    if to_drop <= 0 {
+                        break;
+                    }
+                    let freed_shas = if let Some(bid) = blob_id {
+                        if !dropped_blobs.insert(bid) {
+                            continue;
+                        }
+                        mark_blob_evicted.execute([bid])?;
+                        del_blob_bodies.execute([bid])?;
+                        raw_blob_shas.remove(&bid).unwrap_or_default()
+                    } else {
+                        del_body.execute([id])?;
+                        mark_evicted.execute([id])?;
+                        direct_shas.remove(&id).unwrap_or_default()
+                    };
+                    let mut freed = sz;
+                    for sha in freed_shas {
+                        if let Some(cnt) = ref_counts.get_mut(&sha) {
+                            *cnt = cnt.saturating_sub(1);
+                            if *cnt == 0 {
+                                freed += blob_sizes.get(&sha).copied().unwrap_or(0);
+                            }
+                        }
+                    }
+                    to_drop -= freed;
+                    evicted += 1;
+                }
             }
-            tx.execute(
-                "DELETE FROM raw_blobs WHERE account_id = ? AND id NOT IN (SELECT blob_id FROM bodies WHERE blob_id IS NOT NULL)",
-                [account_id],
-            )?;
+            tx.commit()?;
         }
-        tx.commit()?;
+        let _ = self.gc_content_blobs();
+        let c = self.c();
         let _ = c.execute_batch("PRAGMA incremental_vacuum(200);");
         Ok(evicted)
     }
@@ -713,21 +970,38 @@ impl Db {
             )?;
             st.query_row([id], |r| r.get(0)).optional()?
         };
-        Ok(stored.map(|b| decompress_raw(&b)))
+        Ok(stored.and_then(|b| self.blobs.decode_raw(&b)))
     }
 
     pub fn has_body_for_uid(&self, folder_id: i64, uid: u32) -> Result<bool> {
-        let c = self.r();
-        let exists: i64 = c
-            .prepare_cached(
-                "SELECT EXISTS(
-                    SELECT 1 FROM bodies b
-                    JOIN messages m ON m.id = b.message_id
-                    WHERE m.folder_id = ? AND m.uid = ?
-                )",
-            )?
-            .query_row(params![folder_id, uid], |r| r.get(0))?;
-        Ok(exists != 0)
+        let stored: Option<Vec<u8>> = {
+            let c = self.r();
+            let mut st = c.prepare_cached(
+                "SELECT CASE WHEN b.blob_id IS NOT NULL THEN rb.raw ELSE b.raw END
+                 FROM bodies b
+                 JOIN messages m ON m.id = b.message_id
+                 LEFT JOIN raw_blobs rb ON rb.id = b.blob_id
+                 WHERE m.folder_id = ? AND m.uid = ?",
+            )?;
+            st.query_row(params![folder_id, uid], |r| r.get(0)).optional()?
+        };
+        Ok(stored.is_some_and(|b| self.blobs.all_blobs_present(&b)))
+    }
+
+    pub fn has_body_by_message_id(&self, folder_id: i64, message_id: &str) -> Result<bool> {
+        let stored: Option<Vec<u8>> = {
+            let c = self.r();
+            let mut st = c.prepare_cached(
+                "SELECT CASE WHEN b.blob_id IS NOT NULL THEN rb.raw ELSE b.raw END
+                 FROM messages m
+                 JOIN bodies b ON b.message_id = m.id
+                 LEFT JOIN raw_blobs rb ON rb.id = b.blob_id
+                 WHERE m.folder_id = ? AND m.message_id = ?
+                 ORDER BY m.id DESC LIMIT 1",
+            )?;
+            st.query_row(params![folder_id, message_id], |r| r.get(0)).optional()?
+        };
+        Ok(stored.is_some_and(|b| self.blobs.all_blobs_present(&b)))
     }
 
     /// (account_id, folder_id, folder_path, uid)

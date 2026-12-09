@@ -1617,10 +1617,22 @@ async fn deliver(db: Arc<Db>, events: broadcast::Sender<Event>, workers: Workers
         Ok(raw) => {
             let _ = db.delete_outbox(row.id);
             let _ = events.send(Event::Outbox);
+            let message_id = row.message_id;
+            // Stash the locally built sent message right away so any Sent / All Mail sync
+            // (including one running during the 5s window before EnsureSent) hydrates it
+            // locally with zero IMAP re-download.
+            let db_stash = db.clone();
+            let acc_id = row.account_id;
+            let mid_stash = message_id.clone();
+            let raw_stash = raw.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let info = parse::body_info(&raw_stash);
+                let _ = db_stash.stash_raw_body(acc_id, &mid_stash, &raw_stash, &info, now());
+            })
+            .await;
             if let Some(tx) = worker_tx(&workers, row.account_id) {
                 // Most servers file SMTP mail into Sent themselves. Give them a moment,
                 // then append a copy only if it didn't show up.
-                let message_id = row.message_id;
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     let _ = tx.send(Cmd::EnsureSent { message_id, raw });

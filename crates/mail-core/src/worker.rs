@@ -1023,6 +1023,23 @@ impl Worker {
             self.db.invalidate_folder_counts(sent_id)?;
             self.sync_folder(sent_id, &sent_path, Some("sent"), false).await?;
         }
+        let mut hydrated = self.db.copy_existing_bodies_for_folder(self.account.id, sent_id)? > 0;
+        if !self.db.has_body_by_message_id(sent_id, message_id)? {
+            let db = self.db.clone();
+            let account_id = self.account.id;
+            let mid = message_id.to_string();
+            let raw_owned = raw.to_vec();
+            let stored_now = tokio::task::spawn_blocking(move || {
+                let info = parse::body_info(&raw_owned);
+                db.store_or_stash_body_by_message_id(account_id, sent_id, &mid, &raw_owned, &info, now_secs())
+            })
+            .await
+            .map_err(|_| anyhow!("Caching sent message failed"))??;
+            hydrated |= stored_now;
+        }
+        if hydrated {
+            self.changed(Some(sent_id));
+        }
         Ok(())
     }
 
@@ -1037,6 +1054,19 @@ impl Worker {
         self.db.invalidate_folder_counts(id)?;
         self.db.delete_by_message_id(id, message_id)?;
         self.sync_folder(id, &path, Some("drafts"), false).await?;
+        let db = self.db.clone();
+        let account_id = self.account.id;
+        let mid = message_id.to_string();
+        let raw_owned = raw.to_vec();
+        let stored_now = tokio::task::spawn_blocking(move || {
+            let info = parse::body_info(&raw_owned);
+            db.store_or_stash_body_by_message_id(account_id, id, &mid, &raw_owned, &info, now_secs())
+        })
+        .await
+        .map_err(|_| anyhow!("Caching draft failed"))??;
+        if stored_now {
+            self.changed(Some(id));
+        }
         Ok(())
     }
 
@@ -1544,6 +1574,12 @@ impl Worker {
                 last_full_sync: if did_full_reconcile { now_secs() } else { prev_state.last_full_sync },
             },
         )?;
+
+        // Hydrate any newly synced rows from local stashes (sent/moved/draft) or cross-folder copies
+        // immediately so even folders without prefetch (e.g. All Mail, Trash) avoid IMAP redownloads.
+        if !newly_added_ids.is_empty() && self.db.copy_existing_bodies_for_folder(self.account.id, folder_id)? > 0 {
+            changed = true;
+        }
 
         // Step 4: Queue newly arrived Inbox & custom-folder mail for rules AFTER reconciliation completes,
         // so rule moves/flag changes never race with `reconcile_flags` on the same sync pass.

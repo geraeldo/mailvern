@@ -24,9 +24,18 @@ CREATE TABLE IF NOT EXISTS moved_bodies (
   snippet TEXT NOT NULL DEFAULT '',
   search_text TEXT NOT NULL DEFAULT '',
   has_attachments INTEGER NOT NULL DEFAULT 0,
+  attachment_names TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL,
   PRIMARY KEY (account_id, message_id)
 );
+
+CREATE TABLE IF NOT EXISTS moved_body_refs (
+  account_id INTEGER NOT NULL,
+  message_id TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  PRIMARY KEY (account_id, message_id, sha256)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_moved_body_refs_sha ON moved_body_refs(sha256);
 "#;
 
 /// Schema history. `PRAGMA user_version` records how many of these have run.
@@ -34,7 +43,34 @@ CREATE TABLE IF NOT EXISTS moved_bodies (
 /// Rules: never edit or reorder a shipped entry. To change the schema, append a new
 /// entry (e.g. `ALTER TABLE messages ADD COLUMN ...`). Each one runs once, in a
 /// transaction, and the database is backed up before any upgrade.
-pub(super) const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13];
+pub(super) const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14];
+
+/// v14: app-owned SHA-256 content-addressed blob registry and reference tables for deduplicating
+/// large MIME parts across messages, drafts, and accounts; refreshes ephemeral `moved_bodies`
+/// cache schema to also carry `attachment_names`.
+pub(super) const V14: &str = r#"
+CREATE TABLE IF NOT EXISTS content_blobs (
+  sha256 TEXT PRIMARY KEY,
+  size INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS raw_blob_refs (
+  raw_blob_id INTEGER NOT NULL REFERENCES raw_blobs(id) ON DELETE CASCADE,
+  sha256 TEXT NOT NULL REFERENCES content_blobs(sha256),
+  PRIMARY KEY (raw_blob_id, sha256)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_raw_blob_refs_sha ON raw_blob_refs(sha256);
+
+CREATE TABLE IF NOT EXISTS direct_body_refs (
+  message_id INTEGER NOT NULL REFERENCES bodies(message_id) ON DELETE CASCADE,
+  sha256 TEXT NOT NULL REFERENCES content_blobs(sha256),
+  PRIMARY KEY (message_id, sha256)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_direct_body_refs_sha ON direct_body_refs(sha256);
+
+DROP TABLE IF EXISTS moved_bodies;
+"#;
 
 /// v13: normalize multiplication/cross lookalikes (`×`, `✕`, `✖`) to ASCII `x` in `messages_fts`
 /// so queries like `AQUA x MPL` match subjects indexed with `AQUA × MPL`.

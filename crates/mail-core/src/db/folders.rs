@@ -110,7 +110,11 @@ impl Db {
         }
         tx.execute("DELETE FROM accounts WHERE id = ?", [id])?;
         tx.execute("DELETE FROM moved_bodies WHERE account_id = ?", [id])?;
+        tx.execute("DELETE FROM moved_body_refs WHERE account_id = ?", [id])?;
         tx.commit()?;
+        drop(c);
+        let _ = self.gc_content_blobs();
+        let c = self.c();
         let _ = c.execute_batch("PRAGMA incremental_vacuum(200);");
         Ok(())
     }

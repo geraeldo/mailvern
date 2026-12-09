@@ -1,4 +1,5 @@
 mod agents;
+mod blobs;
 mod folders;
 mod messages;
 mod migrations;
@@ -14,7 +15,8 @@ pub use outbox::{DueSnooze, OutboxRow};
 use crate::icons::Icon;
 use crate::model::*;
 use anyhow::{anyhow, Result};
-use messages::{assign_thread, decompress_raw};
+use blobs::BlobStore;
+use messages::assign_thread;
 use migrations::{migrate, CACHES};
 #[cfg(test)]
 use migrations::{migrate_with, MIGRATIONS, SCHEMA_VERSION, V1, V2, V3, V4, V5, V6, V7};
@@ -29,6 +31,7 @@ pub type OutboxSummaryRow = (i64, i64, String, i64, Option<String>);
 pub struct Db {
     conn: Mutex<Connection>,
     read: Mutex<Connection>,
+    blobs: BlobStore,
 }
 
 /// Persisted IMAP sync watermarks for a folder.
@@ -176,7 +179,7 @@ impl Db {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         read.execute_batch(READ_PRAGMAS)?;
-        let db = Db { conn: Mutex::new(conn), read: Mutex::new(read) };
+        let db = Db { conn: Mutex::new(conn), read: Mutex::new(read), blobs: BlobStore::new(path) };
         db.assign_threads()?;
         db.repair_html_snippets()?;
         Ok(db)
@@ -209,7 +212,7 @@ impl Db {
         let updates: Vec<(i64, String, String)> = candidates
             .into_iter()
             .filter_map(|(id, old_snippet, stored_raw)| {
-                let raw = decompress_raw(&stored_raw);
+                let raw = self.blobs.decode_raw(&stored_raw)?;
                 let info = crate::parse::body_info(&raw);
                 if info.snippet != old_snippet {
                     Some((id, info.snippet, info.search_text))
@@ -239,6 +242,7 @@ impl Db {
     /// Reclaims freed pages (when incremental auto_vacuum is active), updates SQLite planner
     /// statistics, and performs a non-blocking WAL checkpoint.
     pub fn maintenance(&self) {
+        let _ = self.gc_content_blobs();
         let c = self.c();
         let _ = c.execute_batch("PRAGMA incremental_vacuum(200); PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);");
     }

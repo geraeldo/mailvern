@@ -2826,6 +2826,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "socket2",
  "tokio",
  "uuid",
@@ -2859,7 +2860,7 @@ dependencies = [
 
 [[package]]
 name = "mailvern"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
